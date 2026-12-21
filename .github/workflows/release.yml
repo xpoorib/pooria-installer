@@ -380,6 +380,12 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
+          # sanity: the served pooriaup asset must match the repo source
+          A="$RUNNER_TEMP/asset.pooriaup"
+          curl -fsSL -o "$A" "https://github.com/${{ github.repository }}/releases/download/v${{ needs.meta.outputs.version }}/pooriaup"
+          echo "::notice::asset sha=$(sha256sum "$A" | cut -d' ' -f1) repo sha=$(sha256sum pooriaup | cut -d' ' -f1)"
+          echo "::notice::asset l21=[$(awk 'NR==21' "$A")] repo l21=[$(awk 'NR==21' pooriaup)]"
+          echo "::notice::asset l1-3=[$(head -3 "$A" | tr '\n' '~')]"
           HA="$RUNNER_TEMP/v-home"; rm -rf "$HA"; mkdir -p "$HA"
           if ! out=$(curl -fsSL "https://github.com/${{ github.repository }}/releases/latest/download/install.sh" \
               | HOME="$HA" POORIA_HOME="$HA/.pooria" GITHUB_TOKEN="$GH_TOKEN" sh 2>&1); then
