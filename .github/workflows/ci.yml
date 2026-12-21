@@ -22,11 +22,16 @@ jobs:
 
       - name: Syntax check (POSIX sh)
         run: |
-          set -e
-          sh -n pooriaup
-          sh -n install.sh
-          for f in dist/*.sh tests/*.sh; do sh -n "$f"; done
-          echo 'syntax ok'
+          fail=0
+          for f in pooriaup install.sh dist/*.sh tests/*.sh; do
+            if ! out=$(sh -n "$f" 2>&1); then
+              printf '%s\n' "$out"
+              echo "::error::sh -n $f failed: $(printf '%s' "$out" | tr '\n' ' ')"
+              fail=1
+            fi
+          done
+          [ "$fail" -eq 0 ] && echo 'syntax ok'
+          exit "$fail"
 
       - name: Offline test suite
         run: sh tests/run.sh
@@ -51,16 +56,30 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Continue'
-          & .\tests\windows\run-tests.ps1
-          exit $LASTEXITCODE
+          $out = & .\tests\windows\run-tests.ps1 2>&1 | Out-String
+          Write-Host $out
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0) {
+            $fails = (($out -split "`n") | Where-Object { $_ -match 'FAIL|Exception|error' }) -join ' | '
+            Write-Host "::error::windows (5.1) suite failed rc=$rc :: $fails"
+          }
+          exit $rc
 
       - name: Windows suite under PowerShell 7
         shell: pwsh
         if: always()
+        env:
+          POORIA_TEST_PSHELL: pwsh.exe
         run: |
           $ErrorActionPreference = 'Continue'
-          & .\tests\windows\run-tests.ps1
-          exit $LASTEXITCODE
+          $out = & .\tests\windows\run-tests.ps1 2>&1 | Out-String
+          Write-Host $out
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0) {
+            $fails = (($out -split "`n") | Where-Object { $_ -match 'FAIL|Exception|error' }) -join ' | '
+            Write-Host "::error::windows (pwsh 7) suite failed rc=$rc :: $fails"
+          }
+          exit $rc
 
   # ---------------------------------------------------------------------------
   # macOS (arm64): POSIX suite on the other supported toolchain host.
@@ -73,10 +92,16 @@ jobs:
 
       - name: Syntax check (POSIX sh)
         run: |
-          set -e
-          sh -n pooriaup
-          sh -n install.sh
-          for f in dist/*.sh tests/*.sh; do sh -n "$f"; done
+          fail=0
+          for f in pooriaup install.sh dist/*.sh tests/*.sh; do
+            if ! out=$(sh -n "$f" 2>&1); then
+              printf '%s\n' "$out"
+              echo "::error::sh -n $f failed: $(printf '%s' "$out" | tr '\n' ' ')"
+              fail=1
+            fi
+          done
+          [ "$fail" -eq 0 ] && echo 'syntax ok'
+          exit "$fail"
 
       - name: Offline test suite
         run: sh tests/run.sh

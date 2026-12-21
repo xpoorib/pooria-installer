@@ -27,12 +27,13 @@ function T([string]$name, [bool]$cond, [string]$detail = '') {
 function T-Eq([string]$name, $expected, $actual) {
     T $name ($expected -eq $actual) "expected [$expected] got [$actual]"
 }
+$script:PSChild = if ($env:POORIA_TEST_PSHELL) { $env:POORIA_TEST_PSHELL } else { 'powershell.exe' }
 function Invoke-PoriaUp([string[]]$argv) {
-    $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RepoRoot 'pooriaup.ps1') @argv 2>&1 | Out-String
+    $out = & $script:PSChild -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RepoRoot 'pooriaup.ps1') @argv 2>&1 | Out-String
     return @{ Out = $out; Rc = $LASTEXITCODE }
 }
 function Invoke-Installer([string[]]$argv) {
-    $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RepoRoot 'install.ps1') @argv 2>&1 | Out-String
+    $out = & $script:PSChild -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RepoRoot 'install.ps1') @argv 2>&1 | Out-String
     return @{ Out = $out; Rc = $LASTEXITCODE }
 }
 
