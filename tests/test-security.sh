@@ -108,8 +108,9 @@ assert_contains "multi-top message" "$OUT" "exactly one top-level directory"
 fresh_test_home
 MISM="$T_TMP/mismatch"
 cp -r "$DIST" "$MISM"
-sed -i.bak 's/^arch=.*/arch=aarch64/' "$MISM/pooria-0.1.0-$OS-$ARCH.manifest" 2>/dev/null || \
-  sed -i '' 's/^arch=.*/arch=aarch64/' "$MISM/pooria-0.1.0-$OS-$ARCH.manifest"
+if [ "$ARCH" = "aarch64" ]; then _wrong_arch=x86_64; else _wrong_arch=aarch64; fi
+sed -i.bak "s/^arch=.*/arch=$_wrong_arch/" "$MISM/pooria-0.1.0-$OS-$ARCH.manifest" 2>/dev/null || \
+  sed -i '' "s/^arch=.*/arch=$_wrong_arch/" "$MISM/pooria-0.1.0-$OS-$ARCH.manifest"
 run_pooriaup install --dist-base "$MISM"
 assert_rc "manifest arch mismatch exits 4" 4 "$RC"
 assert_contains "arch mismatch message" "$OUT" "does not match host"
