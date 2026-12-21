@@ -39,7 +39,7 @@ jobs:
           out=$(sh tests/run.sh 2>&1); rc=$?
           printf '%s\n' "$out"
           if [ "$rc" -ne 0 ]; then
-            fails=$(printf '%s\n' "$out" | grep -E 'FAIL|error:|Error' | head -40 | tr '\n' '|')
+            fails=$(printf '%s\n' "$out" | grep -E 'FAIL|error|Error|missing|FAILED|expected' | head -40 | tr '\n' '|')
             echo "::error::offline suite failed rc=$rc :: $fails"
           fi
           exit "$rc"
@@ -52,7 +52,7 @@ jobs:
           out=$(sh tests/run.sh 2>&1); rc=$?
           printf '%s\n' "$out"
           if [ "$rc" -ne 0 ]; then
-            fails=$(printf '%s\n' "$out" | grep -E 'FAIL|error:|Error' | head -40 | tr '\n' '|')
+            fails=$(printf '%s\n' "$out" | grep -E 'FAIL|error|Error|missing|FAILED|expected' | head -40 | tr '\n' '|')
             echo "::error::network suite failed rc=$rc :: $fails"
           fi
           exit "$rc"
@@ -133,7 +133,7 @@ jobs:
           out=$(sh tests/run.sh 2>&1); rc=$?
           printf '%s\n' "$out"
           if [ "$rc" -ne 0 ]; then
-            fails=$(printf '%s\n' "$out" | grep -E 'FAIL|error:|Error' | head -40 | tr '\n' '|')
+            fails=$(printf '%s\n' "$out" | grep -E 'FAIL|error|Error|missing|FAILED|expected' | head -40 | tr '\n' '|')
             echo "::error::macos offline suite failed rc=$rc :: $fails"
           fi
           exit "$rc"

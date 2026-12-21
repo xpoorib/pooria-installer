@@ -92,6 +92,12 @@ make_stub_toolchain() {
   _mo_out=$1; _mo_ver=$2; _mo_ch=${3:-stable}
   _mo_bindir="$T_TMP/stub-bin-$_mo_ver"
   mkdir -p "$_mo_bindir" "$_mo_out"
+  _mo_os=$(uname -s | tr 'A-Z' 'a-z' | sed 's/^linux$/linux/;s/^darwin$/macos/')
+  case "$(uname -m)" in
+    x86_64|amd64)  _mo_arch=x86_64 ;;
+    aarch64|arm64) _mo_arch=aarch64 ;;
+    *)             _mo_arch=$(uname -m) ;;
+  esac
   cat > "$_mo_bindir/por" <<STUB
 #!/bin/sh
 # POORIA stub toolchain (test fixture)
@@ -105,7 +111,14 @@ STUB
     --binary "$_mo_bindir/por" \
     --version "$_mo_ver" --os "$(uname -s | tr 'A-Z' 'a-z' | sed 's/^linux$/linux/;s/^darwin$/macos/')" \
     --arch "$(case "$(uname -m)" in x86_64|amd64) echo x86_64;; aarch64|arm64) echo aarch64;; *) uname -m;; esac)" \
-    --out "$_mo_out" --channel "$_mo_ch" >/dev/null
+    --out "$_mo_out" --channel "$_mo_ch" >/dev/null || {
+      echo "make_stub_toolchain: package-toolchain FAILED (ver=$_mo_ver os=$_mo_os arch=$_mo_arch)" >&2
+    }
+  _mo_asset="pooria-$_mo_ver-$_mo_os-$_mo_arch.tar.gz"
+  if [ ! -f "$_mo_out/$_mo_asset" ]; then
+    echo "make_stub_toolchain: expected asset missing: $_mo_asset ; dist has: $(ls "$_mo_out" 2>/dev/null | tr '\n' ' ')" >&2
+    _fail "stub asset $_mo_asset created"
+  fi
   printf '%s\n' "$_mo_ver" > "$_mo_out/channel-$_mo_ch.txt"
   printf '%s\n' "$_mo_ver" > "$_mo_out/versions.txt"
 }
