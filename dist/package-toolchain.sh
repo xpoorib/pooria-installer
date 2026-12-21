@@ -66,8 +66,10 @@ STAGE=$(mktemp -d "${TMPDIR:-/tmp}/pooria-pkg.XXXXXX")
 trap 'rm -rf "$STAGE"' EXIT INT TERM
 
 mkdir -p "$STAGE/$TOP" "$OUT"
-cp "$BIN" "$STAGE/$TOP/por"
-chmod 0755 "$STAGE/$TOP/por"
+BIN_NAME=por
+[ "$OS" = "windows" ] && BIN_NAME=por.exe
+cp "$BIN" "$STAGE/$TOP/$BIN_NAME"
+chmod 0755 "$STAGE/$TOP/$BIN_NAME"
 for e in $EXTRAS; do
   [ -e "$e" ] || die "extra file not found: $e"
   cp -R "$e" "$STAGE/$TOP/"

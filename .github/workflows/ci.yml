@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # POSIX suite: bash -n syntax, unit/security/recovery/installer tests,
+  # and (opt-in by env) the network suite against the live GitHub API.
+  # ---------------------------------------------------------------------------
+  test-linux:
+    name: linux · sh test suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Syntax check (POSIX sh)
+        run: |
+          set -e
+          sh -n pooriaup
+          sh -n install.sh
+          for f in dist/*.sh tests/*.sh; do sh -n "$f"; done
+          echo 'syntax ok'
+
+      - name: Offline test suite
+        run: sh tests/run.sh
+
+      - name: Network test suite (live GitHub API + source build)
+        env:
+          POORIA_TEST_NETWORK: '1'
+        run: sh tests/run.sh
+
+  # ---------------------------------------------------------------------------
+  # Windows: the same suite executed under Windows PowerShell 5.1 (the
+  # supported floor) and PowerShell 7 (pwsh) — install, upgrade, rollback,
+  # uninstall, security refusals, PATH handling.
+  # ---------------------------------------------------------------------------
+  test-windows:
+    name: windows · ${{ matrix.shell }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Windows test suite (${{ matrix.shell }})
+        shell: ${{ matrix.shell }} {0}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          & .\tests\windows\run-tests.ps1
+          exit $LASTEXITCODE
+
+  # ---------------------------------------------------------------------------
+  # macOS (arm64): POSIX suite on the other supported toolchain host.
+  # ---------------------------------------------------------------------------
+  test-macos:
+    name: macos · sh test suite
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Syntax check (POSIX sh)
+        run: |
+          set -e
+          sh -n pooriaup
+          sh -n install.sh
+          for f in dist/*.sh tests/*.sh; do sh -n "$f"; done
+
+      - name: Offline test suite
+        run: sh tests/run.sh
+
+  # ---------------------------------------------------------------------------
+  # Shell script style gate (advisory): shellcheck runs when available.
+  # ---------------------------------------------------------------------------
+  shellcheck:
+    name: shellcheck (advisory)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run shellcheck
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+          shellcheck -S warning pooriaup install.sh dist/*.sh || true

@@ -7,6 +7,20 @@ T_FAIL=0
 T_NAME="${T_NAME:-unnamed test}"
 T_TMP=""
 
+# macOS/BSD compatibility: tests use sha256sum; macOS ships shasum/openssl.
+# A shell function is inherited by the test scripts' subshells.
+if ! command -v sha256sum >/dev/null 2>&1; then
+  if command -v shasum >/dev/null 2>&1; then
+    sha256sum() { shasum -a 256 "$@"; }
+  elif command -v openssl >/dev/null 2>&1; then
+    sha256sum() {
+      for _f in "$@"; do
+        printf '%s  %s\n' "$(openssl dgst -sha256 "$_f" | awk '{print $NF}')" "$_f"
+      done
+    }
+  fi
+fi
+
 t_begin() {
   T_NAME=$1
   T_TMP=$(mktemp -d "${TMPDIR:-/tmp}/pooria-test.XXXXXX")

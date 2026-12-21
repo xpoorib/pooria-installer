@@ -24,6 +24,7 @@ while [ $# -gt 0 ]; do
     --version) VERSION=$2; shift 2 ;;
     --channel) CHANNEL=$2; shift 2 ;;
     --out)     OUT=$2; shift 2 ;;
+    --os)      PKG_OS=$2; shift 2 ;;
     --repo)    REPO=$2; shift 2 ;;
     -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
     *) die "unknown option: $1" ;;
@@ -66,18 +67,23 @@ echo "==> building (make)"
   tail -n 30 "$WORK/build.log" >&2
   exit 1
 }
-[ -f "$SRC/por" ] || die "build produced no ./por"
+POR_BIN="$SRC/por"
+[ -f "$SRC/por.exe" ] && POR_BIN="$SRC/por.exe"
+[ -f "$POR_BIN" ] || die "build produced no ./por[.exe]"
 
 if [ -z "$VERSION" ]; then
-  VERSION=$("$SRC/por" version 2>/dev/null | head -n 1 | grep -Eo '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1 || true)
+  VERSION=$("$POR_BIN" version 2>/dev/null | head -n 1 | grep -Eo '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1 || true)
   [ -n "$VERSION" ] || die "could not determine por version — pass --version"
 fi
 
-case "$(uname -s)" in
-  Linux)  PKG_OS=linux ;;
-  Darwin) PKG_OS=macos ;;
-  *)      PKG_OS=unknown ;;
-esac
+if [ -z "${PKG_OS:-}" ]; then
+  case "$(uname -s)" in
+    Linux)                PKG_OS=linux ;;
+    Darwin)               PKG_OS=macos ;;
+    MINGW*|MSYS*|CYGWIN*) PKG_OS=windows ;;
+    *)                    PKG_OS=unknown ;;
+  esac
+fi
 case "$(uname -m)" in
   x86_64|amd64)  PKG_ARCH=x86_64 ;;
   aarch64|arm64) PKG_ARCH=aarch64 ;;
@@ -86,7 +92,7 @@ esac
 
 mkdir -p "$OUT"
 set -- \
-  --binary "$SRC/por" \
+  --binary "$POR_BIN" \
   --version "$VERSION" \
   --os "$PKG_OS" \
   --arch "$PKG_ARCH" \
@@ -99,6 +105,19 @@ set -- \
   --extra "$SRC/lib"
 if [ -d "$SRC/examples" ]; then
   set -- "$@" --extra "$SRC/examples"
+fi
+# Windows: pull in the MinGW/UCRT runtime DLLs por.exe links against so the
+# archive is self-contained on machines without MSYS2 installed.
+if [ "$PKG_OS" = "windows" ] && command -v objdump >/dev/null 2>&1; then
+  for dll in $(objdump -p "$POR_BIN" | awk '/DLL Name:/ {print $3}'); do
+    for p in "/ucrt64/bin/$dll" "/mingw64/bin/$dll"; do
+      if [ -f "$p" ]; then
+        set -- "$@" --extra "$p"
+        echo "==> runtime dll: ${p##*/}"
+        break
+      fi
+    done
+  done
 fi
 sh "$(dirname "$0")/package-toolchain.sh" "$@"
 

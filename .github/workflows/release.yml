@@ -1,0 +1,336 @@
+# Release — builds every supported platform's POORIA toolchain, assembles
+# offline bundles + the Windows graphical installer, and publishes a GitHub
+# Release. Runs entirely on GitHub-hosted runners; no paid infrastructure.
+#
+# Trigger:
+#   git tag v0.1.0 && git push origin v0.1.0     (normal release)
+#   workflow_dispatch (version + source_ref)     (manual rebuild)
+#
+# Artifacts published per release:
+#   pooria-<v>-<os>-<arch>.tar.gz(.sha256|.manifest)   toolchain archives
+#   pooria-<v>-offline-<os>-<arch>.tar.gz(.sha256)     offline bundles
+#   POORIA-Setup-<v>-windows-x64.exe                   graphical installer
+#   pooriaup, install.sh, pooriaup.ps1, install.ps1     bootstrap scripts
+#   channel-stable.txt, channel-prerelease.txt, versions.txt
+#
+# The toolchain is always built from xpoorib/pooria-language at the ref in
+# `source_ref` (default: main), pinned to its commit SHA in the manifest.
+
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (no v prefix), e.g. 0.1.0'
+        required: true
+        default: '0.1.0'
+      source_ref:
+        description: 'pooria-language git ref to build from'
+        required: false
+        default: 'main'
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Resolve version + source ref once for every downstream job.
+  # ---------------------------------------------------------------------------
+  meta:
+    name: resolve release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      source_ref: ${{ steps.meta.outputs.source_ref }}
+    steps:
+      - id: meta
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          IN_VERSION: ${{ inputs.version }}
+          IN_SOURCE_REF: ${{ inputs.source_ref }}
+        run: |
+          if [ "$EVENT" = "push" ]; then
+            V="${REF_NAME#v}"
+          else
+            V="${IN_VERSION}"
+          fi
+          SRC="${IN_SOURCE_REF:-main}"
+          [ -n "$SRC" ] || SRC=main
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "source_ref=$SRC" >> "$GITHUB_OUTPUT"
+          echo "releasing version=$V source_ref=$SRC"
+
+  # ---------------------------------------------------------------------------
+  # POSIX toolchain builds (linux x64/arm64, macOS arm64/intel).
+  # ---------------------------------------------------------------------------
+  build:
+    name: toolchain · ${{ matrix.pkg_os }}-${{ matrix.arch }}
+    needs: meta
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            pkg_os: linux
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            pkg_os: linux
+            arch: aarch64
+          - runner: macos-15
+            pkg_os: macos
+            arch: aarch64
+          - runner: macos-15-intel
+            pkg_os: macos
+            arch: x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build + package toolchain
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+          SRC_REF: ${{ needs.meta.outputs.source_ref }}
+        run: |
+          set -e
+          sh dist/build-toolchain.sh \
+            --ref "$SRC_REF" --version "$VER" --os "${{ matrix.pkg_os }}" \
+            --out dist
+
+      - name: Add bootstrap scripts
+        run: |
+          set -e
+          hash256() {
+            if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"
+            else shasum -a 256 "$1"; fi
+          }
+          cp pooriaup install.sh pooriaup.ps1 install.ps1 dist/
+          hash256 pooriaup   > dist/pooriaup.sha256
+          hash256 install.sh > dist/install.sh.sha256
+          hash256 pooriaup.ps1 > dist/pooriaup.ps1.sha256
+          hash256 install.ps1 > dist/install.ps1.sha256
+
+      - name: Build offline bundle
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+        run: |
+          set -e
+          sh dist/make-offline-bundle.sh \
+            --dist dist --version "$VER" \
+            --os "${{ matrix.pkg_os }}" --arch "${{ matrix.arch }}" \
+            --out "dist/pooria-$VER-offline-${{ matrix.pkg_os }}-${{ matrix.arch }}.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.pkg_os }}-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Windows x64 toolchain: built with MSYS2 UCRT64 (the environment the
+  # upstream project itself supports), packaged with the same scripts.
+  # ---------------------------------------------------------------------------
+  build-windows:
+    name: toolchain · windows-x86_64
+    needs: meta
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-make
+            mingw-w64-ucrt-x86_64-python
+            tar
+            curl
+
+      - name: Build + package toolchain (MSYS2)
+        shell: msys2 {0}
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+          SRC_REF: ${{ needs.meta.outputs.source_ref }}
+        run: |
+          set -e
+          sh dist/build-toolchain.sh \
+            --ref "$SRC_REF" --version "$VER" --os windows --out dist
+
+      - name: Add bootstrap scripts + offline bundle
+        shell: msys2 {0}
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+        run: |
+          set -e
+          cp pooriaup install.sh pooriaup.ps1 install.ps1 dist/
+          sha256sum pooriaup  > dist/pooriaup.sha256
+          sha256sum install.sh > dist/install.sh.sha256
+          sha256sum pooriaup.ps1 > dist/pooriaup.ps1.sha256
+          sha256sum install.ps1 > dist/install.ps1.sha256
+          sh dist/make-offline-bundle.sh \
+            --dist dist --version "$VER" \
+            --os windows --arch x86_64 \
+            --out "dist/pooria-$VER-offline-windows-x86_64.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows-x86_64
+          path: dist/
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Windows graphical installer: Inno Setup compiles the offline bundle into
+  # a per-user POORIA-Setup.exe (no admin rights at install time).
+  # ---------------------------------------------------------------------------
+  build-gui:
+    name: gui · windows-x64 setup
+    needs: [meta, build-windows]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-windows-x86_64
+          path: dist
+
+      - name: Unpack offline bundle as GUI payload
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+        shell: pwsh
+        run: |
+          $tar = "dist\pooria-$env:VER-offline-windows-x86_64.tar.gz"
+          if (-not (Test-Path $tar)) { throw "missing $tar" }
+          New-Item -ItemType Directory -Path dist\payload -Force | Out-Null
+          tar -xzf $tar -C dist\payload --strip-components=1
+
+      - name: Compile Inno Setup script
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { $iscc = "$env:ProgramFiles\Inno Setup 6\ISCC.exe" }
+          & $iscc "/DAppVersion=$env:VER" "/DPayloadDir=$PWD\dist\payload" "windows\gui\POORIA-Setup.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gui-setup
+          path: windows/gui/POORIA-Setup-*.exe
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Assemble everything and publish the GitHub Release.
+  # ---------------------------------------------------------------------------
+  publish:
+    name: publish release
+    needs: [meta, build, build-windows, build-gui]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: assets
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: gui-setup
+          path: assets
+
+      - name: Assemble channel files
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+        run: |
+          set -e
+          python3 - <<'PYEOF'
+          import glob, os
+
+          def vkey(v: str):
+              core = v.split('-')[0].split('+')[0]
+              return tuple(int(x) if x.isdigit() else 0 for x in core.split('.'))
+
+          entries = []
+          for m in sorted(glob.glob('assets/*.manifest')):
+              kv = {}
+              for line in open(m, encoding='utf-8'):
+                  line = line.strip()
+                  if line and not line.startswith('#') and '=' in line:
+                      k, v = line.split('=', 1)
+                      kv[k] = v
+              if 'version' in kv:
+                  entries.append((kv['version'], kv.get('channel', 'stable')))
+
+          if not entries:
+              raise SystemExit('no manifests found to build channel files')
+
+          versions   = [v for v, _ in entries]
+          stables    = [v for v, c in entries if c == 'stable']
+          overall    = max(versions, key=vkey)
+          stable     = max(stables, key=vkey) if stables else overall
+
+          open('assets/versions.txt', 'w').write(overall + '\n')
+          open('assets/channel-stable.txt', 'w').write(stable + '\n')
+          open('assets/channel-prerelease.txt', 'w').write(overall + '\n')
+          print('channel files:', 'stable=' + stable, 'latest=' + overall)
+          PYEOF
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ needs.meta.outputs.version }}
+        run: |
+          set -e
+          TAG="v$VER"
+          # release notes: plain text, lists the platform matrix + integrity story
+          NOTES="$(cat <<EOF
+          POORIA $VER — installer + version manager release.
+
+          ## Contents
+          * Toolchain archives: pooria-$VER-<os>-<arch>.tar.gz (+ .sha256, .manifest)
+            for linux-x86_64, linux-aarch64, macos-x86_64, macos-aarch64, windows-x86_64
+          * Offline bundles: pooria-$VER-offline-<os>-<arch>.tar.gz (install with no network)
+          * Windows graphical installer: POORIA-Setup-$VER-windows-x64.exe (per-user, no admin)
+          * Bootstrap scripts: pooriaup / install.sh (Linux, macOS), pooriaup.ps1 / install.ps1 (Windows)
+          * Channel pointers: versions.txt, channel-stable.txt, channel-prerelease.txt
+
+          ## Integrity
+          Every archive ships a SHA-256 sidecar and a signed-off manifest;
+          installers verify checksums before extraction and refuse unsafe
+          archive paths.
+
+          ## Source
+          Toolchain built from xpoorib/pooria-language at the ref recorded in
+          each manifest (\`source-ref\`), pinned by commit SHA.
+
+          ## Install
+          curl -fsSL https://github.com/xpoorib/pooria-installer/releases/latest/download/install.sh | sh
+          # Windows:
+          #   powershell -ExecutionPolicy Bypass -File install.ps1
+          #   ...or run POORIA-Setup-$VER-windows-x64.exe
+          EOF
+          )"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" assets/* --clobber
+          else
+            TARGET_ARGS=""
+            git rev-parse -q --verify "refs/tags/$TAG" >/dev/null 2>&1 || \
+              TARGET_ARGS="--target $GITHUB_SHA"
+            gh release create "$TAG" \
+              --title "POORIA $VER" \
+              --notes "$NOTES" \
+              $TARGET_ARGS \
+              assets/*
+          fi
+          echo "published $TAG"
