@@ -15,8 +15,12 @@ jobs:
   # and (opt-in by env) the network suite against the live GitHub API.
   # ---------------------------------------------------------------------------
   test-linux:
-    name: linux · sh test suite
-    runs-on: ubuntu-latest
+    name: linux (${{ matrix.runner }}) · sh test suite
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v4
 
@@ -109,8 +113,8 @@ jobs:
   # macOS (arm64): POSIX suite on the other supported toolchain host.
   # ---------------------------------------------------------------------------
   test-macos:
-    name: macos · sh test suite
-    runs-on: macos-latest
+    name: macos (intel) · sh test suite
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
