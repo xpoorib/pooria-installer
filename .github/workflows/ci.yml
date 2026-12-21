@@ -54,13 +54,17 @@ jobs:
 
       - name: Windows suite under Windows PowerShell 5.1
         shell: powershell
+        env:
+          SUITE_SHELL: powershell.exe
         run: |
-          $ErrorActionPreference = 'Continue'
-          $out = & .\tests\windows\run-tests.ps1 2>&1 | Out-String
-          Write-Host $out
+          $log = Join-Path $env:RUNNER_TEMP 'suite-51.log'
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\windows\run-tests.ps1 2>&1 |
+            Out-File -FilePath $log -Encoding utf8
           $rc = $LASTEXITCODE
+          Get-Content $log | Write-Host
           if ($rc -ne 0) {
-            $fails = (($out -split "`n") | Where-Object { $_ -match 'FAIL|Exception|error' }) -join ' | '
+            $fails = ((Get-Content $log) -join ' | ')
+            if ($fails.Length -gt 3000) { $fails = $fails.Substring($fails.Length - 3000) }
             Write-Host "::error::windows (5.1) suite failed rc=$rc :: $fails"
           }
           exit $rc
@@ -71,12 +75,14 @@ jobs:
         env:
           POORIA_TEST_PSHELL: pwsh.exe
         run: |
-          $ErrorActionPreference = 'Continue'
-          $out = & .\tests\windows\run-tests.ps1 2>&1 | Out-String
-          Write-Host $out
+          $log = Join-Path $env:RUNNER_TEMP 'suite-7.log'
+          & pwsh.exe -NoProfile -File .\tests\windows\run-tests.ps1 2>&1 |
+            Out-File -FilePath $log -Encoding utf8
           $rc = $LASTEXITCODE
+          Get-Content $log | Write-Host
           if ($rc -ne 0) {
-            $fails = (($out -split "`n") | Where-Object { $_ -match 'FAIL|Exception|error' }) -join ' | '
+            $fails = ((Get-Content $log) -join ' | ')
+            if ($fails.Length -gt 3000) { $fails = $fails.Substring($fails.Length - 3000) }
             Write-Host "::error::windows (pwsh 7) suite failed rc=$rc :: $fails"
           }
           exit $rc
