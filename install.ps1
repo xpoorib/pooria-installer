@@ -70,32 +70,48 @@ $opt = @{
 }
 
 $argv = $args
+$ValueFlags = @('version', 'channel', 'distbase', 'offline', 'ref',
+                'components', 'prefix', 'managerurl')
 for ($i = 0; $i -lt $argv.Count; $i++) {
-    $a = $argv[$i]
-    if ($a -match '^(--|-)(version)$') { $opt.Version = $argv[++$i] }
-    elseif ($a -match '^--?version=') { $opt.Version = ($a -split '=', 2)[1] }
-    elseif ($a -match '^--?channel$') { $opt.Channel = $argv[++$i] }
-    elseif ($a -match '^--?channel=') { $opt.Channel = ($a -split '=', 2)[1] }
-    elseif ($a -match '^--?dist-base$') { $opt.Dist = $argv[++$i] }
-    elseif ($a -match '^--?dist-base=') { $opt.Dist = ($a -split '=', 2)[1] }
-    elseif ($a -match '^--?offline$') { $opt.Offline = $argv[++$i] }
-    elseif ($a -match '^--?offline=') { $opt.Offline = ($a -split '=', 2)[1] }
-    elseif ($a -match '^--?ref$') { $opt.Ref = $argv[++$i] }
-    elseif ($a -match '^--?ref=') { $opt.Ref = ($a -split '=', 2)[1] }
-    elseif ($a -match '^--?components$') { $opt.Comps = $argv[++$i] }
-    elseif ($a -match '^--?components=') { $opt.Comps = ($a -split '=', 2)[1] }
-    elseif ($a -match '^--?prefix$') { $opt.Prefix = $argv[++$i] }
-    elseif ($a -match '^--?prefix=') { $opt.Prefix = ($a -split '=', 2)[1] }
-    elseif ($a -match '^--?manager-url$') { $opt.Manager = $argv[++$i] }
-    elseif ($a -match '^--?manager-url=') { $opt.Manager = ($a -split '=', 2)[1] }
-    elseif ($a -match '^--?from-source$') { $opt.FS = $true }
-    elseif ($a -match '^--?no-build$') { $opt.NB = $true }
-    elseif ($a -match '^--?no-modify-path$') { $opt.MP = $false }
-    elseif ($a -match '^--?dry-run$') { $opt.Dry = $true }
-    elseif ($a -match '^--?uninstall$') { $opt.Uninstall = $true }
-    elseif ($a -match '^--?purge$') { $opt.Purge = $true }
-    elseif ($a -match '^--?(h|help)$') { Show-Help; exit 0 }
-    else { Write-ErrM "unknown option: $a (see: install.ps1 -Help)"; exit 1 }
+    $a = [string]$argv[$i]
+    $inline = $null
+    $eq = $a.IndexOf('=')
+    if ($a.Length -gt 1 -and $a[0] -eq '-' -and $eq -gt 0) {
+        $inline = $a.Substring($eq + 1)
+        $a = $a.Substring(0, $eq)
+    }
+    $flag = ($a -replace '-', '').ToLowerInvariant()
+
+    if ($ValueFlags -contains $flag) {
+        $val = $inline
+        if ($null -eq $val) {
+            if ($i + 1 -ge $argv.Count) { Write-ErrM "missing value for option $a"; exit 1 }
+            $i++
+            $val = [string]$argv[$i]
+        }
+        switch ($flag) {
+            'version'    { $opt.Version = $val }
+            'channel'    { $opt.Channel = $val }
+            'distbase'   { $opt.Dist = $val }
+            'offline'    { $opt.Offline = $val }
+            'ref'        { $opt.Ref = $val }
+            'components' { $opt.Comps = $val }
+            'prefix'     { $opt.Prefix = $val }
+            'managerurl' { $opt.Manager = $val }
+        }
+        continue
+    }
+
+    if ($flag -eq 'fromsource')    { $opt.FS = $true;  continue }
+    if ($flag -eq 'nobuild')       { $opt.NB = $true;  continue }
+    if ($flag -eq 'nomodifypath')  { $opt.MP = $false; continue }
+    if ($flag -eq 'dryrun')        { $opt.Dry = $true; continue }
+    if ($flag -eq 'uninstall')     { $opt.Uninstall = $true; continue }
+    if ($flag -eq 'purge')         { $opt.Purge = $true; continue }
+    if ($flag -eq 'help' -or $flag -eq 'h') { Show-Help; exit 0 }
+
+    Write-ErrM "unknown option: $a (see: install.ps1 -Help)"
+    exit 1
 }
 
 if ($opt.Prefix) { $PoriaHome = $opt.Prefix }

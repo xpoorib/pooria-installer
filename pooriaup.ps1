@@ -1148,7 +1148,7 @@ function Invoke-Doctor([string[]]$rest) {
     $fails = 0; $warns = 0
     Write-Host "pooriaup doctor — checking $os-$arch"
 
-    function R([string]$level, [string]$msg, [string]$hint = '') {
+    function Write-DoctorCheck([string]$level, [string]$msg, [string]$hint = '') {
         switch ($level) {
             'ok' { Write-Host "  OK    $msg" -ForegroundColor Green }
             'warn' {
@@ -1166,16 +1166,16 @@ function Invoke-Doctor([string[]]$rest) {
     }
     $script:DocFails = 0; $script:DocWarns = 0
 
-    if ($arch -eq 'x86_64') { R ok "platform $os-$arch is supported" }
-    else { R fail "platform $os-$arch is not supported" "supported: $($SupportedPlatforms -join ', ')" }
+    if ($arch -eq 'x86_64') { Write-DoctorCheck ok "platform $os-$arch is supported" }
+    else { Write-DoctorCheck fail "platform $os-$arch is not supported" "supported: $($SupportedPlatforms -join ', ')" }
 
-    if (Test-Path $PoriaHome) { R ok "POORIA_HOME exists ($PoriaHome)" }
-    else { R fail "POORIA_HOME missing ($PoriaHome)" 'run: pooriaup install' }
+    if (Test-Path $PoriaHome) { Write-DoctorCheck ok "POORIA_HOME exists ($PoriaHome)" }
+    else { Write-DoctorCheck fail "POORIA_HOME missing ($PoriaHome)" 'run: pooriaup install' }
     foreach ($d in 'bin', 'versions', 'staging', 'cache') {
         $p = Join-Path $PoriaHome $d
-        if (Test-Path $p) { R ok "directory $d/ present" }
-        elseif ($fix) { New-Item -ItemType Directory -Path $p -Force | Out-Null; R ok "directory $d/ recreated" }
-        else { R fail "directory $d/ missing" 'run: pooriaup doctor --fix' }
+        if (Test-Path $p) { Write-DoctorCheck ok "directory $d/ present" }
+        elseif ($fix) { New-Item -ItemType Directory -Path $p -Force | Out-Null; Write-DoctorCheck ok "directory $d/ recreated" }
+        else { Write-DoctorCheck fail "directory $d/ missing" 'run: pooriaup doctor --fix' }
     }
 
     $lock = Join-Path $PoriaHome 'lock'
@@ -1185,51 +1185,51 @@ function Invoke-Doctor([string[]]$rest) {
         if (Test-Path $pidFile) { try { $ownerPid = (Get-Content $pidFile -Raw).Trim() } catch { } }
         $alive = $false
         if ($ownerPid) { try { $null = [System.Diagnostics.Process]::GetProcessId([int]$ownerPid); $alive = $true } catch { } }
-        if ($alive) { R info "an operation is currently running (pid $ownerPid)" }
-        elseif ($fix) { Remove-Item -Recurse -Force $lock; R ok 'stale lock removed' }
-        else { R warn 'stale lock from an interrupted operation' 'run: pooriaup doctor --fix' }
+        if ($alive) { Write-DoctorCheck info "an operation is currently running (pid $ownerPid)" }
+        elseif ($fix) { Remove-Item -Recurse -Force $lock; Write-DoctorCheck ok 'stale lock removed' }
+        else { Write-DoctorCheck warn 'stale lock from an interrupted operation' 'run: pooriaup doctor --fix' }
     }
     $staging = Join-Path $PoriaHome 'staging'
     $left = @(Get-ChildItem $staging -Force -ErrorAction SilentlyContinue)
     if ($left.Count -gt 0) {
-        if ($fix) { Clear-StagingLeftovers; R ok "cleared $($left.Count) interrupted-install leftover(s)" }
-        else { R warn "$($left.Count) interrupted-install leftover(s) in staging/" 'run: pooriaup doctor --fix' }
-    } else { R ok 'no interrupted installs pending' }
+        if ($fix) { Clear-StagingLeftovers; Write-DoctorCheck ok "cleared $($left.Count) interrupted-install leftover(s)" }
+        else { Write-DoctorCheck warn "$($left.Count) interrupted-install leftover(s) in staging/" 'run: pooriaup doctor --fix' }
+    } else { Write-DoctorCheck ok 'no interrupted installs pending' }
 
     $active = Get-Active
-    if (-not $active) { R warn 'no active version' 'run: pooriaup install' }
-    elseif (-not (Test-Installed $active)) { R fail "active version '$active' is missing from versions/" 'run: pooriaup install (or: pooriaup use <other>)' }
+    if (-not $active) { Write-DoctorCheck warn 'no active version' 'run: pooriaup install' }
+    elseif (-not (Test-Installed $active)) { Write-DoctorCheck fail "active version '$active' is missing from versions/" 'run: pooriaup install (or: pooriaup use <other>)' }
     else {
-        R ok "active version: $active"
-        if (Test-ToolchainHealth (Get-VersionDir $active)) { R ok "'por version' runs" }
-        else { R fail "'por version' does not run for $active" "reinstall: pooriaup install $active --reinstall" }
+        Write-DoctorCheck ok "active version: $active"
+        if (Test-ToolchainHealth (Get-VersionDir $active)) { Write-DoctorCheck ok "'por version' runs" }
+        else { Write-DoctorCheck fail "'por version' does not run for $active" "reinstall: pooriaup install $active --reinstall" }
     }
 
     $porShim = Join-Path (Join-Path $PoriaHome 'bin') 'por.cmd'
-    if (Test-Path $porShim) { R ok 'shim bin/por.cmd present'; if ($fix) { Write-Shims } }
-    elseif ($fix) { Write-Shims; R ok 'shims regenerated' }
-    else { R fail 'shim bin/por.cmd missing' 'run: pooriaup doctor --fix' }
+    if (Test-Path $porShim) { Write-DoctorCheck ok 'shim bin/por.cmd present'; if ($fix) { Write-Shims } }
+    elseif ($fix) { Write-Shims; Write-DoctorCheck ok 'shims regenerated' }
+    else { Write-DoctorCheck fail 'shim bin/por.cmd missing' 'run: pooriaup doctor --fix' }
 
-    if (Test-PathHasHomeBin) { R ok "$((Join-Path $PoriaHome 'bin')) is on PATH" }
-    elseif ($fix) { [void](Add-UserPath (Join-Path $PoriaHome 'bin')); R ok 'PATH configured' }
-    else { R warn "$((Join-Path $PoriaHome 'bin')) not on PATH" 'run: pooriaup doctor --fix (then open a new terminal)' }
+    if (Test-PathHasHomeBin) { Write-DoctorCheck ok "$((Join-Path $PoriaHome 'bin')) is on PATH" }
+    elseif ($fix) { [void](Add-UserPath (Join-Path $PoriaHome 'bin')); Write-DoctorCheck ok 'PATH configured' }
+    else { Write-DoctorCheck warn "$((Join-Path $PoriaHome 'bin')) not on PATH" 'run: pooriaup doctor --fix (then open a new terminal)' }
 
-    if ((Test-HasCmd tar.exe) -or (Test-HasCmd tar)) { R ok 'tar present' } else { R fail 'tar not found' 'Windows 10 1803+ includes tar.exe' }
-    if ((Test-HasCmd curl.exe) -or (Test-HasCmd Invoke-WebRequest)) { R ok 'downloader present' } else { R fail 'no downloader available' }
-    R ok 'SHA-256 tool present (Get-FileHash)'
-    if ((Test-HasCmd make) -and ((Test-HasCmd gcc) -or (Test-HasCmd clang))) { R info 'C toolchain available (source builds possible)' }
-    else { R info 'no C toolchain (prebuilt releases will still work)' }
+    if ((Test-HasCmd tar.exe) -or (Test-HasCmd tar)) { Write-DoctorCheck ok 'tar present' } else { Write-DoctorCheck fail 'tar not found' 'Windows 10 1803+ includes tar.exe' }
+    if ((Test-HasCmd curl.exe) -or (Test-HasCmd Invoke-WebRequest)) { Write-DoctorCheck ok 'downloader present' } else { Write-DoctorCheck fail 'no downloader available' }
+    Write-DoctorCheck ok 'SHA-256 tool present (Get-FileHash)'
+    if ((Test-HasCmd make) -and ((Test-HasCmd gcc) -or (Test-HasCmd clang))) { Write-DoctorCheck info 'C toolchain available (source builds possible)' }
+    else { Write-DoctorCheck info 'no C toolchain (prebuilt releases will still work)' }
 
     $settingsFile = Get-SettingsPath
     if (Test-Path $settingsFile) {
         $bad = @(Get-Content $settingsFile | Where-Object { $_ -notmatch '^[A-Za-z0-9_.-]+=' -and $_ -ne '' })
-        if ($bad.Count -eq 0) { R ok 'settings.conf readable' }
-        elseif ($fix) { Remove-Item $settingsFile -Force; R ok 'corrupt settings.conf removed' }
-        else { R warn 'settings.conf looks corrupt' 'run: pooriaup doctor --fix' }
-    } else { R info 'no settings.conf yet (defaults in use)' }
+        if ($bad.Count -eq 0) { Write-DoctorCheck ok 'settings.conf readable' }
+        elseif ($fix) { Remove-Item $settingsFile -Force; Write-DoctorCheck ok 'corrupt settings.conf removed' }
+        else { Write-DoctorCheck warn 'settings.conf looks corrupt' 'run: pooriaup doctor --fix' }
+    } else { Write-DoctorCheck info 'no settings.conf yet (defaults in use)' }
 
     $pend = Get-Setting 'components.pending' ''
-    if ($pend) { R info "components pending publication: $pend" }
+    if ($pend) { Write-DoctorCheck info "components pending publication: $pend" }
 
     Write-Host ''
     if ($script:DocFails -gt 0) {
@@ -1396,7 +1396,9 @@ function Main([string[]]$argv) {
 try {
     Main -argv $args
 } catch {
-    Write-ErrM $_.Exception.Message
+    $pos = ''
+    try { $pos = " [$($_.InvocationInfo.ScriptLineNumber):$($_.InvocationInfo.OffsetInLine)]" } catch { }
+    Write-ErrM "$($_.Exception.Message)$pos"
     exit 1
 } finally {
     Lock-Release

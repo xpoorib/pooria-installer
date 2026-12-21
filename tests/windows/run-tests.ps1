@@ -208,7 +208,7 @@ if ($LASTEXITCODE -eq 0) {
     '0.1.0' | Set-Content (Join-Path $Bad 'channel-stable.txt') -Encoding Ascii
     '0.1.0' | Set-Content (Join-Path $Bad 'versions.txt') -Encoding Ascii
     $env:POORIA_DIST_BASE = $Bad
-    $r = Invoke-PoriaUp @('install', '0.1.0')
+    $r = Invoke-PoriaUp @('install', '0.1.0', '--reinstall')
     T-Eq 'traversal archive exits 4' 4 $r.Rc
     T 'traversal message' ($r.Out -like '*unsafe archive*') $r.Out
     T 'no escaped file' (-not (Test-Path (Join-Path $FakeHome 'escape.txt')))
