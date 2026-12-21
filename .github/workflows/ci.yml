@@ -34,12 +34,28 @@ jobs:
           exit "$fail"
 
       - name: Offline test suite
-        run: sh tests/run.sh
+        run: |
+          set +e
+          out=$(sh tests/run.sh 2>&1); rc=$?
+          printf '%s\n' "$out"
+          if [ "$rc" -ne 0 ]; then
+            fails=$(printf '%s\n' "$out" | grep -E 'FAIL|error:|Error' | head -40 | tr '\n' '|')
+            echo "::error::offline suite failed rc=$rc :: $fails"
+          fi
+          exit "$rc"
 
       - name: Network test suite (live GitHub API + source build)
         env:
           POORIA_TEST_NETWORK: '1'
-        run: sh tests/run.sh
+        run: |
+          set +e
+          out=$(sh tests/run.sh 2>&1); rc=$?
+          printf '%s\n' "$out"
+          if [ "$rc" -ne 0 ]; then
+            fails=$(printf '%s\n' "$out" | grep -E 'FAIL|error:|Error' | head -40 | tr '\n' '|')
+            echo "::error::network suite failed rc=$rc :: $fails"
+          fi
+          exit "$rc"
 
   # ---------------------------------------------------------------------------
   # Windows: the same suite executed under Windows PowerShell 5.1 (the
@@ -112,7 +128,15 @@ jobs:
           exit "$fail"
 
       - name: Offline test suite
-        run: sh tests/run.sh
+        run: |
+          set +e
+          out=$(sh tests/run.sh 2>&1); rc=$?
+          printf '%s\n' "$out"
+          if [ "$rc" -ne 0 ]; then
+            fails=$(printf '%s\n' "$out" | grep -E 'FAIL|error:|Error' | head -40 | tr '\n' '|')
+            echo "::error::macos offline suite failed rc=$rc :: $fails"
+          fi
+          exit "$rc"
 
   # ---------------------------------------------------------------------------
   # Shell script style gate (advisory): shellcheck runs when available.
