@@ -1,0 +1,4 @@
+.test-dist/
+.scratch/
+dist-out/
+*.log
