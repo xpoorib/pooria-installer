@@ -223,11 +223,30 @@ jobs:
           VER: ${{ needs.meta.outputs.version }}
         shell: pwsh
         run: |
-          choco install innosetup -y --no-progress
+          $ErrorActionPreference = 'Continue'
+          $log = Join-Path $env:RUNNER_TEMP 'iscc.log'
+          & choco install innosetup -y --no-progress 2>&1 | Out-File -FilePath $log -Encoding utf8
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0) {
+            Get-Content $log | Write-Host
+            Write-Host "::error::choco install innosetup failed rc=$rc"
+            exit $rc
+          }
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { $iscc = "$env:ProgramFiles\Inno Setup 6\ISCC.exe" }
-          & $iscc "/DAppVersion=$env:VER" "/DPayloadDir=$PWD\dist\payload" "windows\gui\POORIA-Setup.iss"
-          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+          if (-not (Test-Path $iscc)) {
+            Write-Host "::error::ISCC.exe not found at $iscc"
+            exit 1
+          }
+          & $iscc "/DAppVersion=$env:VER" "/DPayloadDir=$PWD\dist\payload" "windows\gui\POORIA-Setup.iss" 2>&1 |
+            Out-File -FilePath $log -Encoding utf8 -Append
+          $rc = $LASTEXITCODE
+          Get-Content $log | Write-Host
+          if ($rc -ne 0) {
+            $tail = ((Get-Content $log) | Select-Object -Last 25) -join ' | '
+            Write-Host "::error::ISCC failed rc=$rc :: $tail"
+          }
+          exit $rc
 
       - uses: actions/upload-artifact@v4
         with:
