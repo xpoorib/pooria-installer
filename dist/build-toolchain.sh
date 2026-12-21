@@ -32,7 +32,13 @@ while [ $# -gt 0 ]; do
 done
 
 have curl || die "curl is required"
-have make || die "make is required"
+MAKE_CMD=make
+if ! have make; then
+  # MSYS2's mingw make ships as mingw32-make.exe
+  if have mingw32-make; then MAKE_CMD=mingw32-make
+  else die "make is required"
+  fi
+fi
 have tar  || die "tar is required"
 if ! have cc && ! have gcc && ! have clang; then
   die "a C compiler (cc/gcc/clang) is required"
@@ -64,7 +70,7 @@ SRC=$(find "$WORK/src" -mindepth 1 -maxdepth 1 -type d | head -n 1)
 PY_CMD=python3
 command -v python3 >/dev/null 2>&1 || PY_CMD=python
 echo "==> building (make, PYTHON=$PY_CMD)"
-( cd "$SRC" && make PYTHON="$PY_CMD" ) > "$WORK/build.log" 2>&1 || {
+( cd "$SRC" && "$MAKE_CMD" PYTHON="$PY_CMD" ) > "$WORK/build.log" 2>&1 || {
   echo "build-toolchain: build failed — tail of log:" >&2
   tail -n 30 "$WORK/build.log" >&2
   exit 1

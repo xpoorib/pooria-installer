@@ -521,7 +521,11 @@ function Test-PathHasHomeBin {
 
 # --------------------------------------------------------- source builds
 function Invoke-SourceBuild([string]$ref, [string]$stage) {
-    if (-not (Test-HasCmd make)) { Exit-With 8 'building from source requires make and a C compiler (install MSYS2 UCRT64 and put its bin on PATH).' }
+    $makeCmd = 'make'
+    if (-not (Test-HasCmd make)) {
+        if (Test-HasCmd mingw32-make) { $makeCmd = 'mingw32-make' }
+        else { Exit-With 8 'building from source requires make and a C compiler (install MSYS2 UCRT64 and put its bin on PATH).' }
+    }
     if (-not ((Test-HasCmd gcc) -or (Test-HasCmd clang) -or (Test-HasCmd cc))) {
         Exit-With 8 'building from source requires a C compiler (gcc/clang from MSYS2 UCRT64).'
     }
@@ -547,7 +551,7 @@ function Invoke-SourceBuild([string]$ref, [string]$stage) {
     $buildLog = Join-Path $stage 'build.log'
     Push-Location $srcDir
     try {
-        & make *> $buildLog
+        & $makeCmd *> $buildLog
         $makeRc = $LASTEXITCODE
     } finally { Pop-Location }
     if ($makeRc -ne 0) {
@@ -1217,7 +1221,7 @@ function Invoke-Doctor([string[]]$rest) {
     if ((Test-HasCmd tar.exe) -or (Test-HasCmd tar)) { Write-DoctorCheck ok 'tar present' } else { Write-DoctorCheck fail 'tar not found' 'Windows 10 1803+ includes tar.exe' }
     if ((Test-HasCmd curl.exe) -or (Test-HasCmd Invoke-WebRequest)) { Write-DoctorCheck ok 'downloader present' } else { Write-DoctorCheck fail 'no downloader available' }
     Write-DoctorCheck ok 'SHA-256 tool present (Get-FileHash)'
-    if ((Test-HasCmd make) -and ((Test-HasCmd gcc) -or (Test-HasCmd clang))) { Write-DoctorCheck info 'C toolchain available (source builds possible)' }
+    if (((Test-HasCmd make) -or (Test-HasCmd mingw32-make)) -and ((Test-HasCmd gcc) -or (Test-HasCmd clang))) { Write-DoctorCheck info 'C toolchain available (source builds possible)' }
     else { Write-DoctorCheck info 'no C toolchain (prebuilt releases will still work)' }
 
     $settingsFile = Get-SettingsPath
