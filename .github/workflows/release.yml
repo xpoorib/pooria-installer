@@ -159,6 +159,8 @@ jobs:
           SRC_REF: ${{ needs.meta.outputs.source_ref }}
         run: |
           set -e
+          export PATH="/ucrt64/bin:$PATH"
+          echo "::notice::win-toolchain tools: make=$(command -v make || echo MISSING) gcc=$(command -v gcc || echo MISSING) python3=$(command -v python3 || echo MISSING) python=$(command -v python || echo MISSING)"
           if ! out=$(sh dist/build-toolchain.sh \
               --ref "$SRC_REF" --version "$VER" --os windows --out dist 2>&1); then
             printf '%s\n' "$out"
@@ -173,6 +175,7 @@ jobs:
           VER: ${{ needs.meta.outputs.version }}
         run: |
           set -e
+          export PATH="/ucrt64/bin:$PATH"
           cp pooriaup install.sh pooriaup.ps1 install.ps1 dist/
           sha256sum pooriaup  > dist/pooriaup.sha256
           sha256sum install.sh > dist/install.sh.sha256
