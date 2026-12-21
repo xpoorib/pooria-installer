@@ -251,7 +251,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: gui-setup
-          path: windows/gui/POORIA-Setup-*.exe
+          path: windows/gui/Output/POORIA-Setup-*.exe
           if-no-files-found: error
 
   # ---------------------------------------------------------------------------
