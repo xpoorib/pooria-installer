@@ -260,7 +260,10 @@ if [ "$OPT_DRY" -eq 1 ]; then
 fi
 
 info "POORIA installer $INSTALLER_VERSION — $HOST_OS-$HOST_ARCH → $POORIA_HOME"
-sh "$WORK/pooriaup" "$@"
+if ! sh "$WORK/pooriaup" "$@"; then
+  _rc=$?
+  die "pooriaup install failed (exit $_rc) — see messages above"
+fi
 
 # persist the manager itself inside POORIA_HOME/bin
 mkdir -p "$POORIA_HOME/bin"

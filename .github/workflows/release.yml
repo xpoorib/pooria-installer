@@ -381,8 +381,13 @@ jobs:
         run: |
           set -e
           HA="$RUNNER_TEMP/v-home"; rm -rf "$HA"; mkdir -p "$HA"
-          curl -fsSL "https://github.com/${{ github.repository }}/releases/latest/download/install.sh" \
-            | HOME="$HA" POORIA_HOME="$HA/.pooria" GITHUB_TOKEN="$GH_TOKEN" sh
+          if ! out=$(curl -fsSL "https://github.com/${{ github.repository }}/releases/latest/download/install.sh" \
+              | HOME="$HA" POORIA_HOME="$HA/.pooria" GITHUB_TOKEN="$GH_TOKEN" sh 2>&1); then
+            printf '%s\n' "$out"
+            echo "::error::bootstrap install failed :: $(printf '%s' "$out" | tail -30 | tr '\n' '|')"
+            exit 1
+          fi
+          printf '%s\n' "$out"
           "$HA/.pooria/bin/por" version
           HOME="$HA" POORIA_HOME="$HA/.pooria" GITHUB_TOKEN="$GH_TOKEN" sh pooriaup doctor
           HOME="$HA" POORIA_HOME="$HA/.pooria" GITHUB_TOKEN="$GH_TOKEN" sh pooriaup list
