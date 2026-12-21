@@ -15,7 +15,13 @@ BASE="http://$PORT"
 # --- 1. tampered toolchain asset must be refused (exit 4) -------------------
 TAMPER="$T_TMP/tamper"
 cp -r "$DIST" "$TAMPER"
-printf 'X' | dd of="$TAMPER/pooria-0.1.0-$(uname -s | tr 'A-Z' 'a-z' | sed 's/^darwin$/macos/')-$(case "$(uname -m)" in x86_64|amd64) echo x86_64;; aarch64|arm64) echo aarch64;; *) uname -m;; esac).tar.gz" \
+_tamper_os=$(uname -s | tr 'A-Z' 'a-z' | sed 's/^darwin$/macos/')
+case "$(uname -m)" in
+  x86_64|amd64) _tamper_arch=x86_64 ;;
+  aarch64|arm64) _tamper_arch=aarch64 ;;
+  *) _tamper_arch=$(uname -m) ;;
+esac
+printf 'X' | dd of="$TAMPER/pooria-0.1.0-$_tamper_os-$_tamper_arch.tar.gz" \
   bs=1 seek=64 conv=notrunc 2>/dev/null
 fresh_test_home
 run_pooriaup install --dist-base "$TAMPER"

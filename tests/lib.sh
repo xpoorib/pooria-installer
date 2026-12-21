@@ -109,8 +109,8 @@ STUB
   chmod 0755 "$_mo_bindir/por"
   sh "$REPO_ROOT/dist/package-toolchain.sh" \
     --binary "$_mo_bindir/por" \
-    --version "$_mo_ver" --os "$(uname -s | tr 'A-Z' 'a-z' | sed 's/^linux$/linux/;s/^darwin$/macos/')" \
-    --arch "$(case "$(uname -m)" in x86_64|amd64) echo x86_64;; aarch64|arm64) echo aarch64;; *) uname -m;; esac)" \
+    --version "$_mo_ver" --os "$_mo_os" \
+    --arch "$_mo_arch" \
     --out "$_mo_out" --channel "$_mo_ch" >/dev/null || {
       echo "make_stub_toolchain: package-toolchain FAILED (ver=$_mo_ver os=$_mo_os arch=$_mo_arch)" >&2
     }
