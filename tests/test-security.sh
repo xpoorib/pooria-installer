@@ -37,7 +37,12 @@ assert_contains "pin mismatch message" "$OUT" "manifest checksum pin mismatch"
 NOSUM="$T_TMP/nosum"
 mkdir -p "$NOSUM"
 OS=$(uname -s | tr 'A-Z' 'a-z' | sed 's/^darwin$/macos/')
-ARCH=$(case "$(uname -m)" in x86_64|amd64) echo x86_64;; aarch64|arm64) echo aarch64;; *) uname -m;; esac)
+_arch=$(uname -m)
+case $_arch in
+  x86_64|amd64) ARCH=x86_64 ;;
+  aarch64|arm64) ARCH=aarch64 ;;
+  *) ARCH=$_arch ;;
+esac
 cp "$DIST/pooria-0.1.0-$OS-$ARCH.tar.gz" "$NOSUM/"
 printf '0.1.0\n' > "$NOSUM/channel-stable.txt"
 printf '0.1.0\n' > "$NOSUM/versions.txt"

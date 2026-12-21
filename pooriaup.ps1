@@ -1,4 +1,4 @@
-# pooriaup.ps1 — official POORIA toolchain installer and version manager
+﻿# pooriaup.ps1 — official POORIA toolchain installer and version manager
 # for Windows. Twin of the POSIX `pooriaup` script: identical commands,
 # flags, on-disk layout, settings and manifest format, so a POORIA_HOME
 # can be inspected from either implementation.

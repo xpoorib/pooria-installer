@@ -1,4 +1,4 @@
-# install.ps1 — official POORIA installer for Windows.
+﻿# install.ps1 — official POORIA installer for Windows.
 #
 #   powershell -ExecutionPolicy Bypass -File install.ps1
 #   powershell -ExecutionPolicy Bypass -File install.ps1 -Channel prerelease

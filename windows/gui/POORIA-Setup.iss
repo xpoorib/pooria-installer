@@ -1,4 +1,4 @@
-; POORIA-Setup.iss — official graphical installer for Windows (x64).
+﻿; POORIA-Setup.iss — official graphical installer for Windows (x64).
 ;
 ; Built by GitHub Actions with Inno Setup 6 (see .github/workflows/release.yml):
 ;   iscc /DAppVersion=<ver> /DPayloadDir=<dir> windows\gui\POORIA-Setup.iss

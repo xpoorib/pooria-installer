@@ -15,7 +15,12 @@ trap 'stop_dist_server' EXIT
 BASE="http://$PORT"
 
 OS=$(uname -s | tr 'A-Z' 'a-z' | sed 's/^darwin$/macos/')
-ARCH=$(case "$(uname -m)" in x86_64|amd64) echo x86_64;; aarch64|arm64) echo aarch64;; *) uname -m;; esac)
+_arch=$(uname -m)
+case $_arch in
+  x86_64|amd64) ARCH=x86_64 ;;
+  aarch64|arm64) ARCH=aarch64 ;;
+  *) ARCH=$_arch ;;
+esac
 
 # --- 1. full online install -------------------------------------------------
 fresh_test_home

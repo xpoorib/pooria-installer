@@ -1,4 +1,4 @@
-# run-tests.ps1 — Windows test suite for pooriaup.ps1 / install.ps1.
+﻿# run-tests.ps1 — Windows test suite for pooriaup.ps1 / install.ps1.
 # Plain PowerShell (no Pester dependency). Exit code 0 = all passed.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\windows\run-tests.ps1
