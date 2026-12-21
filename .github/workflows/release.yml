@@ -362,3 +362,76 @@ jobs:
               assets/*
           fi
           echo "published $TAG"
+
+  # ---------------------------------------------------------------------------
+  # Post-release smoke tests: install from the PUBLISHED release exactly the
+  # way a user would (bootstrap one-liner / install.ps1), then exercise the
+  # lifecycle. These prove the release is actually consumable.
+  # ---------------------------------------------------------------------------
+  verify-posix:
+    name: verify · linux install from release
+    needs: [meta, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Bootstrap one-liner (releases/latest/download/install.sh)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          HA="$RUNNER_TEMP/v-home"; rm -rf "$HA"; mkdir -p "$HA"
+          curl -fsSL "https://github.com/${{ github.repository }}/releases/latest/download/install.sh" \
+            | HOME="$HA" POORIA_HOME="$HA/.pooria" GITHUB_TOKEN="$GH_TOKEN" sh
+          "$HA/.pooria/bin/por" version
+          HOME="$HA" POORIA_HOME="$HA/.pooria" GITHUB_TOKEN="$GH_TOKEN" sh pooriaup doctor
+          HOME="$HA" POORIA_HOME="$HA/.pooria" GITHUB_TOKEN="$GH_TOKEN" sh pooriaup list
+          HOME="$HA" POORIA_HOME="$HA/.pooria" GITHUB_TOKEN="$GH_TOKEN" sh pooriaup rollback || true
+
+      - name: Offline bundle install (no network path)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          HB="$RUNNER_TEMP/v-offline"; rm -rf "$HB"; mkdir -p "$HB"
+          TAG="v${{ needs.meta.outputs.version }}"
+          curl -fsSL -o "$HB/bundle.tar.gz" \
+            "https://github.com/${{ github.repository }}/releases/download/$TAG/pooria-${{ needs.meta.outputs.version }}-offline-linux-x86_64.tar.gz"
+          tar -xzf "$HB/bundle.tar.gz" -C "$HB"
+          HOME="$HB" POORIA_HOME="$HB/.pooria" \
+            sh "$HB/pooria-${{ needs.meta.outputs.version }}-offline-linux-x86_64/install.sh" --offline "$HB/pooria-${{ needs.meta.outputs.version }}-offline-linux-x86_64"
+          "$HB/.pooria/bin/por" version
+
+  verify-windows:
+    name: verify · windows install.ps1 from release
+    needs: [meta, publish]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: install.ps1 from releases/latest/download
+        shell: powershell
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $tag = "v${{ needs.meta.outputs.version }}"
+          $base = "https://github.com/${{ github.repository }}/releases/latest/download"
+          $wd = Join-Path $env:RUNNER_TEMP 'v-win'
+          Remove-Item -Recurse -Force $wd -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $wd -Force | Out-Null
+          Invoke-WebRequest -Uri "$base/install.ps1" -OutFile (Join-Path $wd 'install.ps1') -UseBasicParsing
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $wd 'install.ps1') 2>&1 |
+            Out-File -FilePath (Join-Path $wd 'install.log') -Encoding utf8
+          $rc = $LASTEXITCODE
+          Get-Content (Join-Path $wd 'install.log') | Write-Host
+          if ($rc -ne 0) {
+            $fails = ((Get-Content (Join-Path $wd 'install.log')) -join ' | ')
+            Write-Host "::error::release install.ps1 failed rc=$rc :: $fails"
+            exit $rc
+          }
+          $por = Join-Path $env:USERPROFILE '.pooria\bin\por.cmd'
+          & cmd.exe /c "`"$por`" version" 2>&1 | Write-Host
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $env:USERPROFILE '.pooria\bin\pooriaup.ps1') doctor 2>&1 | Write-Host
+          # clean up the runner machine
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $wd 'install.ps1') -Uninstall 2>&1 | Write-Host
