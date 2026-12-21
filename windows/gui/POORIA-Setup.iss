@@ -117,14 +117,6 @@ begin
   end;
 end;
 
-procedure BroadcastEnvironmentChange();
-var
-  ResultValue: DWORD;
-begin
-  SendMessageTimeout(HWND_BROADCAST, WM_SETTINGCHANGE, 0,
-    PChar('Environment'), SMTO_ABORTIFHUNG, 5000, ResultValue);
-end;
-
 // ---------------------------------------------------------------------------
 // Install: run the bundled install.ps1 exactly like the CLI would
 // ---------------------------------------------------------------------------
@@ -159,7 +151,6 @@ begin
       '-Offline "' + ExpandConstant('{app}\payload') + '"', ErrText);
     if InstallOk then begin
       AppendToUserPath(BinDir());
-      BroadcastEnvironmentChange();
       if WizardIsTaskSelected('healthcheck') then
         Exec('powershell.exe',
           '-NoProfile -ExecutionPolicy Bypass -File "'
@@ -208,7 +199,6 @@ begin
     end;
   end;
   RemoveFromUserPath(BinDir());
-  BroadcastEnvironmentChange();
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
