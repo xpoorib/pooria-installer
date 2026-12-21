@@ -61,8 +61,10 @@ tar -xzf "$WORK/src.tar.gz" -C "$WORK/src"
 SRC=$(find "$WORK/src" -mindepth 1 -maxdepth 1 -type d | head -n 1)
 [ -n "$SRC" ] || die "source archive layout unexpected"
 
-echo "==> building (make)"
-( cd "$SRC" && make ) > "$WORK/build.log" 2>&1 || {
+PY_CMD=python3
+command -v python3 >/dev/null 2>&1 || PY_CMD=python
+echo "==> building (make, PYTHON=$PY_CMD)"
+( cd "$SRC" && make PYTHON="$PY_CMD" ) > "$WORK/build.log" 2>&1 || {
   echo "build-toolchain: build failed — tail of log:" >&2
   tail -n 30 "$WORK/build.log" >&2
   exit 1

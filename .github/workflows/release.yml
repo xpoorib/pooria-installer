@@ -150,6 +150,7 @@ jobs:
             mingw-w64-ucrt-x86_64-python
             tar
             curl
+            python
 
       - name: Build + package toolchain (MSYS2)
         shell: msys2 {0}
@@ -158,8 +159,13 @@ jobs:
           SRC_REF: ${{ needs.meta.outputs.source_ref }}
         run: |
           set -e
-          sh dist/build-toolchain.sh \
-            --ref "$SRC_REF" --version "$VER" --os windows --out dist
+          if ! out=$(sh dist/build-toolchain.sh \
+              --ref "$SRC_REF" --version "$VER" --os windows --out dist 2>&1); then
+            printf '%s\n' "$out"
+            echo "::error::windows toolchain build failed: $(printf '%s' "$out" | tail -25 | tr '\n' '|')"
+            exit 1
+          fi
+          printf '%s\n' "$out"
 
       - name: Add bootstrap scripts + offline bundle
         shell: msys2 {0}
