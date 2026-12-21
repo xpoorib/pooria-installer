@@ -42,17 +42,21 @@ jobs:
   # uninstall, security refusals, PATH handling.
   # ---------------------------------------------------------------------------
   test-windows:
-    name: windows · ${{ matrix.shell }}
+    name: windows · powershell 5.1 + 7
     runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        shell: [powershell, pwsh]
     steps:
       - uses: actions/checkout@v4
 
-      - name: Windows test suite (${{ matrix.shell }})
-        shell: ${{ matrix.shell }} {0}
+      - name: Windows suite under Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          & .\tests\windows\run-tests.ps1
+          exit $LASTEXITCODE
+
+      - name: Windows suite under PowerShell 7
+        shell: pwsh
+        if: always()
         run: |
           $ErrorActionPreference = 'Continue'
           & .\tests\windows\run-tests.ps1
