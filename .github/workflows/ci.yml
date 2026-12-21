@@ -57,6 +57,7 @@ jobs:
         env:
           SUITE_SHELL: powershell.exe
         run: |
+          $ErrorActionPreference = 'Continue'
           $log = Join-Path $env:RUNNER_TEMP 'suite-51.log'
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\windows\run-tests.ps1 2>&1 |
             Out-File -FilePath $log -Encoding utf8
@@ -75,6 +76,7 @@ jobs:
         env:
           POORIA_TEST_PSHELL: pwsh.exe
         run: |
+          $ErrorActionPreference = 'Continue'
           $log = Join-Path $env:RUNNER_TEMP 'suite-7.log'
           & pwsh.exe -NoProfile -File .\tests\windows\run-tests.ps1 2>&1 |
             Out-File -FilePath $log -Encoding utf8
