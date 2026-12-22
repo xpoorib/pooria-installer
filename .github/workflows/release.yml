@@ -277,6 +277,28 @@ jobs:
           name: gui-setup
           path: assets
 
+      - name: Normalize text assets (Windows artifacts may carry CRLF)
+        run: |
+          set -e
+          # dash/bash reject `set -eu\r`, so every POSIX-facing script in the
+          # release must be LF regardless of which build job's artifact won
+          # the merge. PowerShell files are normalized too, for determinism.
+          for f in assets/*.sh assets/pooriaup assets/*.ps1; do
+            [ -f "$f" ] || continue
+            sed -i 's/\r$//' "$f"
+          done
+          # sidecars must match the final bytes that are actually uploaded
+          ( cd assets && \
+              sha256sum pooriaup     > pooriaup.sha256 && \
+              sha256sum install.sh   > install.sh.sha256 && \
+              sha256sum pooriaup.ps1 > pooriaup.ps1.sha256 && \
+              sha256sum install.ps1  > install.ps1.sha256 )
+          if grep -q $'\r' assets/pooriaup assets/install.sh; then
+            echo "::error::CR still present in POSIX bootstrap scripts after normalization"
+            exit 1
+          fi
+          echo "normalized: $(sha256sum assets/pooriaup assets/install.sh | tr '\n' ' ')"
+
       - name: Assemble channel files
         env:
           VER: ${{ needs.meta.outputs.version }}
@@ -385,7 +407,10 @@ jobs:
           curl -fsSL -o "$A" "https://github.com/${{ github.repository }}/releases/download/v${{ needs.meta.outputs.version }}/pooriaup"
           echo "::notice::asset sha=$(sha256sum "$A" | cut -d' ' -f1) repo sha=$(sha256sum pooriaup | cut -d' ' -f1)"
           echo "::notice::asset l21=[$(awk 'NR==21' "$A")] repo l21=[$(awk 'NR==21' pooriaup)]"
-          echo "::notice::asset l1-3=[$(head -3 "$A" | tr '\n' '~')]"
+          if [ "$(sha256sum "$A" | cut -d' ' -f1)" != "$(sha256sum pooriaup | cut -d' ' -f1)" ]; then
+            echo "::error::served pooriaup asset differs from repo source (EOL corruption or staleness)"
+            exit 1
+          fi
           HA="$RUNNER_TEMP/v-home"; rm -rf "$HA"; mkdir -p "$HA"
           if ! out=$(curl -fsSL "https://github.com/${{ github.repository }}/releases/latest/download/install.sh" \
               | HOME="$HA" POORIA_HOME="$HA/.pooria" GITHUB_TOKEN="$GH_TOKEN" sh 2>&1); then

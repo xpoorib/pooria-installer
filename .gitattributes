@@ -1,0 +1,4 @@
+# POSIX shell scripts must be LF on every platform: dash/bash reject CR
+# (a CRLF `set -eu\r` fails with "Illegal option -").
+*.sh text eol=lf
+pooriaup text eol=lf
