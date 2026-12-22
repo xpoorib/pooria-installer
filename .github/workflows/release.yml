@@ -433,7 +433,13 @@ jobs:
             find "$HA" -maxdepth 4 2>/dev/null | sed 's/^/::error::   /' | head -50
             exit 1
           fi
-          "$HA/.pooria/bin/por" version
+          # the shim resolves POORIA_HOME from $HOME — export the test home
+          # for every subsequent command, not just the bootstrap itself
+          export HOME="$HA" POORIA_HOME="$HA/.pooria"
+          if ! "$POORIA_HOME/bin/por" version; then
+            echo "::error::por version via shim failed (active=$(cat "$POORIA_HOME/active" 2>/dev/null || echo none))"
+            exit 1
+          fi
           HOME="$HA" POORIA_HOME="$HA/.pooria" GITHUB_TOKEN="$GH_TOKEN" sh pooriaup doctor
           HOME="$HA" POORIA_HOME="$HA/.pooria" GITHUB_TOKEN="$GH_TOKEN" sh pooriaup list
           HOME="$HA" POORIA_HOME="$HA/.pooria" GITHUB_TOKEN="$GH_TOKEN" sh pooriaup rollback || true
