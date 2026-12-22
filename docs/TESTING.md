@@ -31,10 +31,26 @@ GitHub API resolution check.
 
 | Job | Runner | What |
 |---|---|---|
-| test-linux | ubuntu-latest | syntax + offline suite + network suite |
-| test-macos | macos-latest (arm64) | syntax + offline suite |
+| test-linux | ubuntu-latest **and** ubuntu-24.04-arm (matrix) | syntax + offline suite + network suite on both arches |
+| test-macos | macos-15-intel (x86_64) | syntax + offline suite (arm64 macOS pool is unreliable — see known gaps) |
 | test-windows | windows-latest × {powershell, pwsh} | full Windows suite under 5.1 and 7 |
 | shellcheck | ubuntu-latest | advisory style gate (`continue-on-error`) |
+
+### Release pipeline (`.github/workflows/release.yml`)
+
+Triggered by pushing a `v*` tag. Builds all five toolchains + the Inno
+GUI installer, publishes the GitHub Release, then runs **post-publish
+smoke tests against the release that was just published**:
+
+| Job | What it proves |
+|---|---|
+| verify-posix | the documented bootstrap one-liner (`releases/latest/download/install.sh`) installs the published release end-to-end (download → SHA-256 → extract → health check → `por version` → `doctor`/`list`), **and** the offline bundle installs with no network. Served `install.sh`/`pooriaup` bytes are asserted identical to the repo source (catches EOL corruption or stale assets). |
+| verify-windows | `install.ps1` from `releases/latest/download` runs the full lifecycle on a real runner: install → `por version` → `doctor` → `-Uninstall`. |
+
+The whole pipeline (10 jobs) was validated end-to-end for `v0.1.0`.
+Note: `macos-aarch64` occasionally hits hosted-runner capacity and the
+run must be re-triggered (`gh run rerun <id> --failed`) — that is
+infrastructure, not code.
 
 ## Coverage map
 
@@ -81,9 +97,10 @@ Be honest with yourself and your users — this is the list:
 3. **Code signing** — installers and scripts are unsigned (no
    certificate); SmartScreen/Defender reputation warnings are expected
    and documented.
-4. **macOS x86_64 builds** — CI builds on `macos-15-intel`, but the POSIX
-   *test suite* runs only on arm64 macOS (test-macos job) — x86_64 macOS
-   is build-tested, not run-tested.
+4. **macOS arm64 run-testing** — the POSIX test suite runs on
+   `macos-15-intel` (x86_64); arm64 macOS runners are capacity-unreliable
+   on the hosted pool, so arm64 macOS is **build-tested only** (release
+   pipeline) while arm64 *Linux* runs the full suite.
 5. **Real LSP/debugger components** — the POORIA language does not ship
    them yet; only the "unavailable → pending" plumbing is tested. The
    first release that publishes a component must add a fixture for the

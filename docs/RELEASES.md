@@ -114,3 +114,29 @@ plain Windows without MSYS2 installed.
 The publish job is idempotent: if the tag's release already exists, assets
 are re-uploaded with `--clobber`. Fix-forward by pushing a new tag —
 released assets are treated as immutable by consumers' caches.
+
+## Post-publish verification
+
+Two smoke-test jobs run after every publish and install from the release
+that was just created, exactly the way a user would:
+
+* **verify-posix** — downloads `install.sh` from
+  `releases/latest/download`, asserts its bytes (and the `pooriaup`
+  bytes) are identical to the repo source, runs the full bootstrap
+  install into a scratch home, then repeats the install from the
+  published **offline bundle** with no network. Fails the release if
+  `por`/shim/health-check is broken.
+* **verify-windows** — downloads `install.ps1` from
+  `releases/latest/download`, runs install → `por version` →
+  `doctor` → `-Uninstall` on a real Windows runner.
+
+## Text-asset normalization (CRLF)
+
+Windows build jobs may produce CRLF copies of the shell scripts when
+their artifacts are merged at publish time — and dash/bash reject a
+CRLF `set -eu` (`Illegal option -`). The publish job therefore normalizes
+every merged text asset (`*.sh`, `pooriaup`, `*.ps1`) to LF, regenerates
+their SHA-256 sidecars to match the final bytes, and hard-fails if a CR
+survives. `.gitattributes` additionally forces `*.sh` / `pooriaup` to LF
+at checkout on every platform. The verify jobs assert served bytes equal
+repo bytes, so this class of corruption cannot ship silently.
