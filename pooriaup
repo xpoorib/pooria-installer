@@ -1,0 +1,2042 @@
+#!/bin/sh
+# pooriaup — official POORIA toolchain installer and version manager.
+#
+# POSIX sh (dash, bash --posix, busybox ash, zsh sh-mode). Windows is
+# supported through the twin implementation pooriaup.ps1; this script
+# refuses to run on Windows hosts on purpose so there is exactly one
+# implementation per platform.
+#
+# Trust model:
+#   * artifacts are fetched over HTTPS from GitHub Releases (or a mirror
+#     configured via POORIA_DIST_BASE) and never from arbitrary hosts;
+#   * every artifact must carry a SHA-256 (.sha256 file) and/or a release
+#     manifest that pins its checksum — mismatch is fatal;
+#   * archives are listed and fully path-validated BEFORE extraction
+#     (no absolute paths, no "..", no symlink escapes, single top dir);
+#   * activation is atomic (tmp + rename); interrupted installs are
+#     detected and cleaned up on the next run (see doctor --fix).
+#
+# Exit codes: 0 ok · 1 generic · 2 usage · 3 network · 4 verification ·
+#   5 unsupported platform · 6 lock busy · 7 not installed · 8 build failure.
+set -u
+
+POORIAUP_VERSION="0.1.0"
+
+# ---------------------------------------------------------------- configuration
+: "${HOME:?HOME is not set}"
+: "${POORIA_HOME:=$HOME/.pooria}"
+: "${POORIA_SOURCE_REPO:=xpoorib/pooria-language}"   # official toolchain source
+: "${POORIA_MIRROR_REPO:=xpoorib/pooria-installer}"  # prebuilt mirror (this project)
+: "${POORIA_GITHUB_API:=https://api.github.com}"
+: "${POORIA_GITHUB:=https://github.com}"
+: "${POORIA_Codeload:=https://codeload.github.com}"
+: "${POORIA_DIST_BASE:=}"        # static mirror: URL or local directory
+: "${POORIA_FROM_SOURCE:=}"      # 1 = always build from source
+: "${POORIA_NO_BUILD:=}"         # 1 = never build from source
+: "${POORIA_NO_AUTO_CHECK:=}"    # 1 = disable automatic update checks
+: "${POORIA_OFFLINE:=}"          # local dir/file: no network at all
+: "${POORIA_MANIFEST_SHA256:=}"  # pin the manifest checksum (supply-chain audit)
+: "${GITHUB_TOKEN:=}"            # optional, raises API rate limits
+
+POORIA_INDEX_TTL=300             # seconds to cache the GitHub release index
+POORIA_CHECK_INTERVAL=86400      # seconds between automatic update checks
+
+# Supported platform pairs. Anything else is refused with a clear message;
+# a pair listed here may still fall back to a source build when the
+# release has no prebuilt asset for it.
+SUPPORTED_PLATFORMS="linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64 windows-x86_64"
+
+# ------------------------------------------------------------------ messaging
+PROGRAM=pooriaup
+_VERBOSE=0
+_QUIET=0
+if [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then
+  C_RED=$(printf '\033[31m'); C_YEL=$(printf '\033[33m'); C_GRN=$(printf '\033[32m')
+  C_BLU=$(printf '\033[36m'); C_OFF=$(printf '\033[0m')
+else
+  C_RED=; C_YEL=; C_GRN=; C_BLU=; C_OFF=
+fi
+
+info()  { [ "$_QUIET" -eq 1 ] && return 0; printf '%s==>%s %s\n' "$C_BLU" "$C_OFF" "$*"; }
+ok()    { [ "$_QUIET" -eq 1 ] && return 0; printf '%s ok%s %s\n' "$C_GRN" "$C_OFF" "$*"; }
+step()  { [ "$_QUIET" -eq 1 ] && return 0; printf '%s==>%s %s\n' "$C_BLU" "$C_OFF" "$*"; }
+warn()  { printf '%swarning:%s %s: %s\n' "$C_YEL" "$C_OFF" "$PROGRAM" "$*" >&2; }
+debug() { [ "$_VERBOSE" -eq 1 ] || return 0; printf '%sdebug:%s %s\n' "$C_DIM" "$C_OFF" "$*" >&2; }
+err()   { printf '%serror:%s %s: %s\n' "$C_RED" "$C_OFF" "$PROGRAM" "$*" >&2; }
+die()   { err "$*"; exit 1; }
+die_c() { _dc=$1; shift; err "$*"; exit "$_dc"; }
+
+# step counters for progress
+STEP_N=0
+STEP_TOTAL=0
+begin_steps() { STEP_TOTAL=$1; STEP_N=0; }
+step_next()   { STEP_N=$((STEP_N + 1)); step "[$STEP_N/$STEP_TOTAL] $*"; }
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+usage() {
+  cat <<'EOF'
+pooriaup — POORIA toolchain installer and version manager
+
+USAGE
+  pooriaup <command> [options]
+
+COMMANDS
+  install [version]     Install a POORIA toolchain (default: latest for channel)
+  update  [version]     Update the active toolchain (default: latest for channel)
+  update --check        Only check whether an update is available
+  list                  List installed versions and the latest available
+  use <version>         Switch the active version (keeps other versions)
+  rollback              Switch back to the previously active version
+  uninstall <version>   Remove an installed version (--all, --purge)
+  doctor [--fix]        Run installation health checks (repair with --fix)
+  component <sub>       Manage optional components: list | install <n> | uninstall <n>
+  selftest              Run built-in integrity checks of this installation
+  version               Print pooriaup's own version
+  help                  Show this help
+
+OPTIONS
+  --channel <stable|prerelease>   Release channel (default: stable)
+  --dist-base <url|dir>           Static mirror instead of GitHub Releases
+  --offline <file|dir>            Offline bundle or extracted dist directory
+  --from-source                   Build the toolchain from source instead of
+                                  downloading prebuilt release assets
+  --no-build                      Never build from source (fail if no assets)
+  --ref <tag|branch|sha>          Source ref for --from-source builds
+  --reinstall                     Replace an already-installed version
+  --no-modify-path                Do not touch shell startup files / PATH
+  --components <a,b>              Request optional components (e.g. lsp,debugger)
+  --force                         Override safety checks (e.g. uninstall active)
+  --purge                         Remove the whole POORIA home (with uninstall)
+  -v, --verbose                   Verbose output
+  -q, --quiet                     Minimal output
+  -h, --help                      Show help
+
+ENVIRONMENT
+  POORIA_HOME            Install root (default: ~/.pooria)
+  POORIA_DIST_BASE       Static mirror URL or directory (see docs/RELEASES.md)
+  POORIA_SOURCE_REPO     Source repository (default: xpoorib/pooria-language)
+  POORIA_MIRROR_REPO     Prebuilt mirror repository (default: xpoorib/pooria-installer)
+  POORIA_MANIFEST_SHA256 Pin the expected manifest SHA-256 (supply-chain audit)
+  GITHUB_TOKEN           Optional GitHub API token (raises rate limits)
+
+EXAMPLES
+  pooriaup install                     # latest stable for this platform
+  pooriaup install 0.1.0               # a specific version
+  pooriaup install --channel prerelease
+  pooriaup install --from-source --ref main
+  pooriaup use 0.1.0 && pooriaup rollback
+  pooriaup doctor --fix
+EOF
+}
+
+# ------------------------------------------------------------------ platform
+host_os() {
+  case "$(uname -s 2>/dev/null || echo unknown)" in
+    Linux|linux)                    echo linux ;;
+    Darwin|darwin)                  echo macos ;;
+    CYGWIN*|MINGW*|MSYS*)           echo windows ;;
+    *)                              echo unknown ;;
+  esac
+}
+
+host_arch() {
+  case "$(uname -m 2>/dev/null || echo unknown)" in
+    x86_64|amd64)                   echo x86_64 ;;
+    aarch64|arm64)                  echo aarch64 ;;
+    i386|i486|i586|i686|x86)        echo x86 ;;
+    armv7l|armv6l|arm)              echo arm ;;
+    *)                              echo unknown ;;
+  esac
+}
+
+platform_supported() {
+  case " $SUPPORTED_PLATFORMS " in
+    *" $1-$2 "*) return 0 ;;
+    *)           return 1 ;;
+  esac
+}
+
+require_supported_platform() {
+  _rp_os=$1; _rp_arch=$2
+  if [ "$_rp_os" = windows ]; then
+    die_c 5 "Windows is managed by the PowerShell implementation. Run install.ps1 or pooriaup.ps1 instead of the sh script."
+  fi
+  if ! platform_supported "$_rp_os" "$_rp_arch"; then
+    case "$_rp_arch" in
+      x86|arm) die_c 5 "unsupported architecture '$_rp_arch' on $_rp_os. Supported platforms: $SUPPORTED_PLATFORMS — or build from source with --from-source if a C toolchain is available." ;;
+      unknown) die_c 5 "unsupported or unrecognized architecture '$(uname -m 2>/dev/null || echo unknown)' on $_rp_os. Supported platforms: $SUPPORTED_PLATFORMS." ;;
+      *)       die_c 5 "no POORIA build for $_rp_os-$_rp_arch yet. Supported platforms: $SUPPORTED_PLATFORMS." ;;
+    esac
+  fi
+}
+
+# ----------------------------------------------------------------- home layout
+home_init() {
+  mkdir -p "$POORIA_HOME/bin" "$POORIA_HOME/versions" "$POORIA_HOME/cache" \
+           "$POORIA_HOME/staging" "$POORIA_HOME/log" "$POORIA_HOME/components" \
+           "$POORIA_HOME/history" 2>/dev/null || die_c 1 "cannot create $POORIA_HOME (permission denied?)"
+}
+
+settings_file() { echo "$POORIA_HOME/settings.conf"; }
+
+_re_escape() { printf '%s' "$1" | sed 's/[.[\*^$]/\\&/g'; }
+
+settings_get() { # key default → value
+  _sg_k=$1; _sg_d=$2
+  _sg_f=$(settings_file)
+  if [ -f "$_sg_f" ]; then
+    _sg_kq=$(_re_escape "$_sg_k")
+    _sg_v=$(grep -E "^$_sg_kq=" "$_sg_f" 2>/dev/null | tail -n 1 | cut -d= -f2-)
+    if [ -n "$_sg_v" ]; then printf '%s\n' "$_sg_v"; return 0; fi
+  fi
+  printf '%s\n' "$_sg_d"
+}
+
+settings_set() { # key value
+  _ss_f=$(settings_file); _ss_k=$1; _ss_v=$2
+  _ss_tmp="$_ss_f.tmp.$$"
+  if [ -f "$_ss_f" ]; then
+    _ss_kq=$(_re_escape "$_ss_k")
+    grep -v -E "^$_ss_kq=" "$_ss_f" > "$_ss_tmp" 2>/dev/null || : > "$_ss_tmp"
+  else
+    : > "$_ss_tmp"
+  fi
+  printf '%s=%s\n' "$_ss_k" "$_ss_v" >> "$_ss_tmp"
+  mv -f "$_ss_tmp" "$_ss_f"
+}
+
+active_version() {
+  if [ -f "$POORIA_HOME/active" ]; then
+    cat "$POORIA_HOME/active" 2>/dev/null
+  fi
+}
+
+set_active() { # version (atomic)
+  _sa_tmp="$POORIA_HOME/active.tmp.$$"
+  printf '%s\n' "$1" > "$_sa_tmp"
+  mv -f "$_sa_tmp" "$POORIA_HOME/active"
+}
+
+version_dir() { echo "$POORIA_HOME/versions/$1"; }
+
+is_installed() { [ -d "$(version_dir "$1")" ] && [ -f "$(version_dir "$1")/.pooria-release" ]; }
+
+history_push() { # version — append most recent last, de-duplicated, capped
+  _hp_h="$POORIA_HOME/history/active.log"
+  touch "$_hp_h" 2>/dev/null || return 0
+  { grep -v -x -F "$1" "$_hp_h" 2>/dev/null || true; printf '%s\n' "$1"; } > "$_hp_h.tmp.$$"
+  tail -n 50 "$_hp_h.tmp.$$" > "$_hp_h" 2>/dev/null || true
+  rm -f "$_hp_h.tmp.$$"
+}
+
+history_prev() { # previous distinct version, or empty
+  _hpr_h="$POORIA_HOME/history/active.log"
+  [ -f "$_hpr_h" ] || return 0
+  _hpr_cur=$(active_version)
+  _hpr_prev=""
+  while IFS= read -r _hpr_line; do
+    [ -n "$_hpr_line" ] || continue
+    [ "$_hpr_line" = "$_hpr_cur" ] && continue
+    _hpr_prev=$_hpr_line
+  done < "$_hpr_h"
+  printf '%s\n' "$_hpr_prev"
+}
+
+# ---------------------------------------------------------------------- locks
+LOCK_DIR="$POORIA_HOME/lock"
+_locked=0
+
+lock_acquire() {
+  _la_tries=0
+  while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+    _la_pid=""
+    [ -f "$LOCK_DIR/pid" ] && _la_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+    if [ -n "$_la_pid" ] && kill -0 "$_la_pid" 2>/dev/null; then
+      die_c 6 "another pooriaup operation is running (pid $_la_pid). Retry when it finishes."
+    fi
+    warn "recovering from an interrupted operation (stale lock${_la_pid:+ from pid $_la_pid})"
+    rm -rf "$LOCK_DIR" 2>/dev/null || true
+    _la_tries=$((_la_tries + 1))
+    [ "$_la_tries" -gt 3 ] && die_c 6 "cannot acquire lock at $LOCK_DIR — remove it manually if no other pooriaup is running."
+  done
+  printf '%s\n' "$$" > "$LOCK_DIR/pid"
+  _locked=1
+}
+
+lock_release() {
+  if [ "$_locked" -eq 1 ]; then
+    rm -rf "$LOCK_DIR" 2>/dev/null || true
+    _locked=0
+  fi
+}
+
+trap 'lock_release' EXIT
+trap 'lock_release; exit 130' INT
+trap 'lock_release; exit 143' TERM
+
+staging_clean() { # remove leftovers from interrupted installs (lock held)
+  [ -d "$POORIA_HOME/staging" ] || return 0
+  find "$POORIA_HOME/staging" -mindepth 1 -maxdepth 1 2>/dev/null | while IFS= read -r _sc_s; do
+    warn "removing interrupted install leftover: $_sc_s"
+    rm -rf "$_sc_s" 2>/dev/null || warn "could not remove $_sc_s — check permissions"
+  done
+}
+
+# ------------------------------------------------------------------ utilities
+now_epoch() { date +%s; }
+
+sha256_of() { # file → hex digest on stdout
+  if have sha256sum; then sha256sum "$1" | awk '{print $1}'
+  elif have shasum;   then shasum -a 256 "$1" | awk '{print $1}'
+  elif have openssl;  then openssl dgst -sha256 "$1" | awk '{print $NF}'
+  else die_c 1 "no SHA-256 tool found (need sha256sum, shasum, or openssl) — refusing to install unverified artifacts."
+  fi
+}
+
+require_downloader() {
+  have curl || have wget || die_c 3 "neither curl nor wget found. Install one of them and re-run."
+}
+
+download() { # url dest
+  _dl_url=$1; _dl_dest=$2
+  case "$_dl_url" in
+    file://*) cp "${_dl_url#file://}" "$_dl_dest" && return 0 ;;
+    http://*|https://*) : ;;
+    *)
+      # plain local path (offline bundles, test mirrors)
+      [ -f "$_dl_url" ] || { err "local file not found: $_dl_url"; return 1; }
+      cp "$_dl_url" "$_dl_dest" && return 0 ;;
+  esac
+  if have curl; then
+    if [ -t 1 ] && [ "$_VERBOSE" -eq 0 ]; then _dl_p="--progress-bar"; else _dl_p="--silent"; fi
+    curl -fL --retry 3 --retry-delay 1 --connect-timeout 10 \
+         --speed-limit 1024 --speed-time 60 \
+         $_dl_p -H "User-Agent: pooriaup/$POORIAUP_VERSION" \
+         -o "$_dl_dest" "$_dl_url"
+  elif have wget; then
+    wget -q -T 60 -O "$_dl_dest" "$_dl_url"
+  else
+    die_c 3 "neither curl nor wget found."
+  fi
+}
+
+# fetch a URL (or local path) to stdout
+fetch_stdout() {
+  _fs_url=$1
+  case "$_fs_url" in
+    file://*) cat "${_fs_url#file://}"; return $? ;;
+    http://*|https://*) : ;;
+    *) [ -f "$_fs_url" ] && cat "$_fs_url" && return 0 ;;
+  esac
+  if have curl; then
+    curl -fsSL --connect-timeout 10 --max-time 60 -H "User-Agent: pooriaup/$POORIAUP_VERSION" "$_fs_url"
+  elif have wget; then
+    wget -q -T 60 -O - "$_fs_url"
+  else
+    return 1
+  fi
+}
+
+# HEAD-style existence probe (cheap, does not download the body)
+http_probe() {
+  case "$1" in
+    http://*|https://*) : ;;
+    *) [ -f "$1" ]; return $? ;;
+  esac
+  if have curl; then
+    curl -fsIL --connect-timeout 10 --max-time 30 -o /dev/null "$1"
+  elif have wget; then
+    wget --spider -q -T 30 "$1"
+  else
+    return 1
+  fi
+}
+
+gh_api() { # api path → stdout
+  _ga_path=$1
+  have curl || return 1
+  if [ -n "$GITHUB_TOKEN" ]; then
+    curl -fsSL --connect-timeout 10 --max-time 60 -H "Accept: application/vnd.github+json" \
+         -H "Authorization: Bearer $GITHUB_TOKEN" -H "User-Agent: pooriaup/$POORIAUP_VERSION" \
+         "$POORIA_GITHUB_API$_ga_path"
+  else
+    curl -fsSL --connect-timeout 10 --max-time 60 -H "Accept: application/vnd.github+json" \
+         -H "User-Agent: pooriaup/$POORIAUP_VERSION" "$POORIA_GITHUB_API$_ga_path"
+  fi
+}
+
+# ------------------------------------------------------------------- semver
+# version → prints "major minor patch pre" (pre may be empty)
+semver_parts() {
+  _sp_v=$1
+  _sp_v=${_sp_v#v}
+  _sp_pre=""
+  case "$_sp_v" in
+    *-*) _sp_pre=${_sp_v#*-}; _sp_v=${_sp_v%%-*} ;;
+  esac
+  _sp_v=${_sp_v%%+*}   # drop build metadata
+  _sp_major=$(printf '%s' "$_sp_v" | cut -d. -f1)
+  _sp_minor=$(printf '%s' "$_sp_v" | cut -d. -f2)
+  _sp_patch=$(printf '%s' "$_sp_v" | cut -d. -f3)
+  case "$_sp_major$_sp_minor$_sp_patch" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  _sp_minor=${_sp_minor:-0}; _sp_patch=${_sp_patch:-0}
+  printf '%s %s %s %s\n' "${_sp_major:-0}" "$_sp_minor" "$_sp_patch" "$_sp_pre"
+}
+
+is_semver() { semver_parts "$1" >/dev/null 2>&1; }
+
+# semver_gt A B → true if A > B (release > its prereleases; build meta ignored)
+semver_gt() {
+  _sgt_a=$(semver_parts "$1") || return 1
+  _sgt_b=$(semver_parts "$2") || return 1
+  # shellcheck disable=SC2086
+  set -- $_sgt_a; _sgt_am=$1; _sgt_ami=$2; _sgt_ap=$3; _sgt_apre=${4:-}
+  # shellcheck disable=SC2086
+  set -- $_sgt_b; _sgt_bm=$1; _sgt_bmi=$2; _sgt_bp=$3; _sgt_bpre=${4:-}
+  [ "$_sgt_am" -gt "$_sgt_bm" ] && return 0
+  [ "$_sgt_am" -lt "$_sgt_bm" ] && return 1
+  [ "$_sgt_ami" -gt "$_sgt_bmi" ] && return 0
+  [ "$_sgt_ami" -lt "$_sgt_bmi" ] && return 1
+  [ "$_sgt_ap" -gt "$_sgt_bp" ] && return 0
+  [ "$_sgt_ap" -lt "$_sgt_bp" ] && return 1
+  # equal numbers: a version WITH prerelease is LOWER
+  if [ -z "$_sgt_apre" ] && [ -n "$_sgt_bpre" ]; then return 0; fi
+  if [ -n "$_sgt_apre" ] && [ -z "$_sgt_bpre" ]; then return 1; fi
+  [ -n "$_sgt_apre" ] || return 1
+  [ "$_sgt_apre" != "$_sgt_bpre" ] || return 1
+  # byte-order compare of prerelease identifiers — adequate for the
+  # rc/beta/alpha identifiers POORIA uses (portable: no sort -V, which
+  # BSD/macOS sort does not support)
+  [ "$(printf '%s\n%s\n' "$_sgt_apre" "$_sgt_bpre" | LC_ALL=C sort | tail -n 1)" = "$_sgt_apre" ]
+}
+
+# ------------------------------------------------------- release index (GitHub)
+# Cached tab-separated index of releases:
+#   tag<TAB>prerelease(true|false)<TAB>asset1,asset2,...
+parse_releases_json() {
+  # Character-level JSON scanner: handles BOTH pretty-printed and compact
+  # GitHub API responses (both formats are observed in the wild). Emits
+  # one line per release: tag<TAB>prerelease<TAB>asset1,asset2,...
+  awk '
+    function str_value(   ) {
+      # pending string closes as a VALUE under the current key
+      if (pending == "") return
+      if (depth == 2 && key == "tag_name") tag = pending
+      else if (depth == 4 && key == "name" && assets_open) {
+        assets = (assets == "" ? pending : assets "," pending)
+      }
+      pending = ""
+    }
+    function scalar_value(   ) {
+      if (tok == "") return
+      if (depth == 2 && key == "prerelease" && (tok == "true" || tok == "false")) pre = tok
+      tok = ""
+    }
+    function flush_release(   ) {
+      if (tag != "") printf "%s\t%s\t%s\n", tag, pre, assets
+      tag = ""; pre = "false"; assets = ""
+    }
+    BEGIN { depth = 0; instr = 0; esc = 0; pending = ""; strbuf = ""
+            tok = ""; key = ""; assets_open = 0; tag = ""; pre = "false"; assets = "" }
+    {
+      n = length($0)
+      for (i = 1; i <= n; i++) {
+        c = substr($0, i, 1)
+        if (instr) {
+          if (esc) { strbuf = strbuf c; esc = 0; continue }
+          if (c == "\\") { esc = 1; continue }
+          if (c == "\"") { instr = 0; pending = strbuf; strbuf = ""; continue }
+          strbuf = strbuf c
+          continue
+        }
+        if (c == "\"") { instr = 1; strbuf = ""; continue }
+        if (c == " " || c == "\t" || c == "\r") {
+          scalar_value()
+          continue
+        }
+        if (c >= "0" && c <= "9" || c >= "a" && c <= "z" || c >= "A" && c <= "Z" ||
+            c == "." || c == "+" || c == "-") {
+          tok = tok c
+          continue
+        }
+        # ':' promotes a pending string to a key (must run BEFORE the
+        # value flush — a key is a string immediately followed by ':')
+        if (c == ":") {
+          if (pending != "") { key = pending; pending = "" }
+          continue
+        }
+        # any other structural character: flush pending values first
+        str_value()
+        scalar_value()
+        if (c == ",") continue
+        if (c == "{") {
+          depth++
+          if (depth == 2) flush_release()
+          continue
+        }
+        if (c == "}") {
+          if (depth == 2) flush_release()
+          if (depth > 0) depth--
+          continue
+        }
+        if (c == "[") {
+          depth++
+          if (depth == 3 && key == "assets") assets_open = 1
+          continue
+        }
+        if (c == "]") {
+          if (assets_open && depth == 3) assets_open = 0
+          if (depth > 0) depth--
+          continue
+        }
+      }
+    }
+    END { str_value(); scalar_value(); flush_release() }
+  '
+}
+
+# repo slug → cached index lines: tag<TAB>pre<TAB>assets
+release_index() { # repo_slug
+  _ri_repo=$1
+  _ri_slug=$(printf '%s' "$_ri_repo" | tr '/' '_')
+  _ri_idx="$POORIA_HOME/cache/releases-$_ri_slug.txt"
+  _ri_ts="$POORIA_HOME/cache/releases-$_ri_slug.ts"
+  _ri_now=$(now_epoch)
+  if [ -f "$_ri_idx" ] && [ -f "$_ri_ts" ]; then
+    _ri_old=$(cat "$_ri_ts" 2>/dev/null || echo 0)
+    if [ $((_ri_now - _ri_old)) -lt "$POORIA_INDEX_TTL" ]; then
+      cat "$_ri_idx"; return 0
+    fi
+  fi
+  if ! gh_api "/repos/$_ri_repo/releases?per_page=100" > "$_ri_idx.raw" 2>/dev/null; then
+    rm -f "$_ri_idx.raw"
+    if [ -f "$_ri_idx" ]; then
+      warn "GitHub API unreachable — using cached release index"
+      cat "$_ri_idx"; return 0
+    fi
+    return 1
+  fi
+  parse_releases_json < "$_ri_idx.raw" > "$_ri_idx" || { rm -f "$_ri_idx.raw"; return 1; }
+  rm -f "$_ri_idx.raw"
+  printf '%s\n' "$_ri_now" > "$_ri_ts"
+  cat "$_ri_idx"
+}
+
+# ------------------------------------------------------------- static dist base
+_DIST_BASE_MEMO=""
+
+dist_base_url() {
+  if [ -n "$_DIST_BASE_MEMO" ]; then
+    printf '%s\n' "$_DIST_BASE_MEMO"
+    return 0
+  fi
+  _db_result=""
+  if [ -n "$POORIA_OFFLINE" ]; then
+    _db_ob=$POORIA_OFFLINE
+    case "$_db_ob" in
+      *.tar.gz|*.tgz)
+        _db_x="$POORIA_HOME/staging/offline-$$"
+        mkdir -p "$_db_x"
+        tar -xzf "$_db_ob" -C "$_db_x" 2>/dev/null || die_c 4 "cannot extract offline bundle: $_db_ob"
+        if [ -f "$_db_x/channel-stable.txt" ] || [ -f "$_db_x/versions.txt" ]; then
+          _db_result=$_db_x
+        else
+          _db_sub=$(find "$_db_x" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -n 1)
+          [ -n "$_db_sub" ] || die_c 4 "offline bundle has no content: $_db_ob"
+          _db_result=$_db_sub
+        fi
+        ;;
+      *)
+        [ -e "$_db_ob" ] || die_c 4 "offline path does not exist: $_db_ob"
+        _db_result=$_db_ob
+        ;;
+    esac
+  else
+    _db_result=$POORIA_DIST_BASE
+  fi
+  case "$_db_result" in
+    file://*) _db_result=${_db_result#file://} ;;
+  esac
+  _DIST_BASE_MEMO=$_db_result
+  printf '%s\n' "$_db_result"
+}
+
+dist_is_local() {
+  _base=$(dist_base_url)
+  [ -n "$_base" ] || return 1
+  case "$_base" in
+    http://*|https://*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+dist_stdout() { # relpath
+  _dso_base=$(dist_base_url)
+  [ -n "$_dso_base" ] || return 1
+  fetch_stdout "$_dso_base/$1"
+}
+
+# ---------------------------------------------------------------- manifest
+# key=value manifest — see docs/RELEASES.md for the schema.
+manifest_get() { # manifest-file key default → value
+  _mg_f=$1; _mg_k=$2; _mg_d=${3:-}
+  [ -f "$_mg_f" ] || { printf '%s\n' "$_mg_d"; return 0; }
+  _mg_kq=$(_re_escape "$_mg_k")
+  _mg_v=$(grep -E "^$_mg_kq=" "$_mg_f" 2>/dev/null | tail -n 1 | cut -d= -f2-)
+  if [ -n "$_mg_v" ]; then printf '%s\n' "$_mg_v"; else printf '%s\n' "$_mg_d"; fi
+}
+
+# ---------------------------------------------------------------- checksums
+verify_sha256() { # file expected_hex context
+  _vs_f=$1; _vs_want=$2; _vs_ctx=$3
+  [ -n "$_vs_want" ] || die_c 4 "internal: no expected SHA-256 for $_vs_ctx"
+  _vs_got=$(sha256_of "$_vs_f")
+  _vs_want=$(printf '%s' "$_vs_want" | tr 'A-F' 'a-f')
+  if [ "$_vs_got" != "$_vs_want" ]; then
+    err "SHA-256 mismatch for $_vs_ctx"
+    err "  expected: $_vs_want"
+    err "  actual:   $_vs_got"
+    err "the download is corrupt or tampered with — not installing it."
+    rm -f "$_vs_f"
+    exit 4
+  fi
+  ok "SHA-256 verified ($(printf '%.12s…' "$_vs_got")) $_vs_ctx"
+}
+
+# verify_artifact <file> <manifest-file-or-empty> <asset-name>
+# Cross-checks: .sha256 sidecar (if present), manifest sha256 (if present),
+# POORIA_MANIFEST_SHA256 pin (manifest itself). At least one checksum source
+# must exist, otherwise installation fails closed.
+verify_artifact() {
+  _va_file=$1; _va_mf=$2; _va_asset=$3
+  _va_ctx=$(basename "$_va_file")
+  _va_mf_hash=""
+  if [ -n "$_va_mf" ] && [ -f "$_va_mf" ]; then
+    if [ -n "$POORIA_MANIFEST_SHA256" ]; then
+      _va_mh=$(sha256_of "$_va_mf")
+      if [ "$_va_mh" != "$(printf '%s' "$POORIA_MANIFEST_SHA256" | tr 'A-F' 'a-f')" ]; then
+        die_c 4 "manifest checksum pin mismatch for $(basename "$_va_mf") (expected $POORIA_MANIFEST_SHA256, got $_va_mh)"
+      fi
+      ok "manifest matches pinned SHA-256"
+    fi
+    _va_mf_hash=$(manifest_get "$_va_mf" sha256)
+  fi
+  _va_side=""
+  if [ -f "$_va_file.sha256" ]; then
+    _va_side=$(awk '{print $1; exit}' "$_va_file.sha256")
+  fi
+  if [ -z "$_va_mf_hash" ] && [ -z "$_va_side" ]; then
+    die_c 4 "no checksum available for $_va_ctx (missing .sha256 and manifest sha256). Refusing to install unverified artifacts. See docs/RELEASES.md."
+  fi
+  if [ -n "$_va_mf_hash" ] && [ -n "$_va_side" ] && \
+     [ "$_va_mf_hash" != "$(printf '%s' "$_va_side" | tr 'A-F' 'a-f')" ]; then
+    die_c 4 "checksum sources disagree for $_va_ctx (manifest says $_va_mf_hash, .sha256 says $_va_side)"
+  fi
+  if [ -n "$_va_mf_hash" ]; then
+    verify_sha256 "$_va_file" "$_va_mf_hash" "$_va_ctx (manifest)"
+  else
+    verify_sha256 "$_va_file" "$_va_side" "$_va_ctx (.sha256)"
+  fi
+}
+
+# ------------------------------------------------------------ archive safety
+# List members, validate every path, reject unsafe archives outright.
+# Prints the single top-level directory on stdout; dies on any violation.
+archive_list_validated() { # archive
+  _alv_arc=$1
+  _alv_list=$(mktemp "${TMPDIR:-/tmp}/pooriaup-list.XXXXXX") || die_c 1 "mktemp failed"
+  case "$_alv_arc" in
+    *.tar.gz|*.tgz) tar -tzf "$_alv_arc" > "$_alv_list" 2>/dev/null \
+                      || { rm -f "$_alv_list"; die_c 4 "cannot read archive $_alv_arc (corrupt?)"; } ;;
+    *.tar)          tar -tf  "$_alv_arc" > "$_alv_list" 2>/dev/null \
+                      || { rm -f "$_alv_list"; die_c 4 "cannot read archive $_alv_arc (corrupt?)"; } ;;
+    *)              rm -f "$_alv_list"; die_c 4 "unsupported archive format: $_alv_arc (expected .tar.gz)" ;;
+  esac
+  if [ ! -s "$_alv_list" ]; then
+    rm -f "$_alv_list"
+    die_c 4 "archive $_alv_arc is empty"
+  fi
+  # validate every member path (absolute paths, "..", and — because a
+  # newline inside a name splits into two lines here — any fragment that
+  # looks unsafe also gets rejected: the check fails closed)
+  if ! awk '
+      BEGIN { bad = 0 }
+      {
+        p = $0
+        if (p == "" || p == "/") { print "empty or root path member" > "/dev/stderr"; bad = 1; exit }
+        if (substr(p, 1, 1) == "/") { print "absolute path in archive: " p > "/dev/stderr"; bad = 1; exit }
+        n = split(p, parts, "/")
+        for (i = 1; i <= n; i++) {
+          if (parts[i] == "..") { print "path traversal in archive: " p > "/dev/stderr"; bad = 1; exit }
+        }
+      }
+      END { exit bad }
+    ' "$_alv_list"; then
+    rm -f "$_alv_list"
+    die_c 4 "unsafe archive $_alv_arc rejected (absolute path or '..' member)"
+  fi
+  # single top-level directory?
+  _alv_tops=$(awk -F/ '{print $1}' "$_alv_list" | sort -u | grep -v '^\.$' || true)
+  rm -f "$_alv_list"
+  _alv_n=$(printf '%s\n' "$_alv_tops" | grep -c . || true)
+  if [ "$_alv_n" -ne 1 ]; then
+    die_c 4 "archive $_alv_arc must contain exactly one top-level directory (found: $(printf '%s' "$_alv_tops" | tr '\n' ' '))"
+  fi
+  printf '%s\n' "$_alv_tops"
+}
+
+extract_validated() { # archive dest_dir top_dir
+  _ev_arc=$1; _ev_dest=$2; _ev_top=$3
+  mkdir -p "$_ev_dest"
+  if ! tar -xzf "$_ev_arc" -C "$_ev_dest" 2>/dev/null; then
+    rm -rf "$_ev_dest"
+    die_c 4 "extraction failed for $_ev_arc"
+  fi
+  # strip setuid/setgid (defence in depth — verified artifacts only, but
+  # never trust archive permission bits blindly)
+  find "$_ev_dest" \( -perm -4000 -o -perm -2000 \) -exec chmod u-s,g-s {} + 2>/dev/null || true
+  [ -d "$_ev_dest/$_ev_top" ] || { rm -rf "$_ev_dest"; die_c 4 "archive layout unexpected (missing $_ev_top/)"; }
+}
+
+# ----------------------------------------------------- GitHub asset resolution
+asset_name_for()     { printf 'pooria-%s-%s-%s.tar.gz\n' "$1" "$2" "$3"; }
+manifest_name_for()  { printf 'pooria-%s-%s-%s.manifest\n' "$1" "$2" "$3"; }
+
+# normalize a user-supplied version: strip leading v if the rest is semver
+normalize_version() {
+  _nv_v=$1
+  case "$_nv_v" in
+    v[0-9]*)
+      if is_semver "${_nv_v#v}"; then printf '%s\n' "${_nv_v#v}"; return 0; fi
+      ;;
+  esac
+  printf '%s\n' "$_nv_v"
+}
+
+# release tag candidates for a version: <ver> and v<ver>
+tag_candidates() { printf '%s\nv%s\n' "$1" "$1"; }
+
+# find a release (official repo first, then mirror) for <tag>;
+# prints: repo<TAB>tag<TAB>pre<TAB>assets
+find_release_by_tag() {
+  _frt_tag=$1
+  for _frt_repo in "$POORIA_SOURCE_REPO" "$POORIA_MIRROR_REPO"; do
+    _frt_line=$(release_index "$_frt_repo" 2>/dev/null | \
+                awk -F'\t' -v t="$_frt_tag" '$1 == t { print; exit }' || true)
+    if [ -n "$_frt_line" ]; then
+      printf '%s\t%s\n' "$_frt_repo" "$_frt_line"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# latest release for <channel> that provides <os>-<arch> prebuilt assets
+# (need_asset=0 → any release); prints repo<TAB>tag<TAB>pre<TAB>assets
+latest_release_for_channel() { # channel os arch need_asset(1|0)
+  _lrc_ch=$1; _lrc_os=$2; _lrc_arch=$3; _lrc_need=$4
+  _lrc_best_tag=""; _lrc_best_repo=""; _lrc_best_pre=""; _lrc_best_assets=""
+  for _lrc_repo in "$POORIA_MIRROR_REPO" "$POORIA_SOURCE_REPO"; do
+    _lrc_idx=$(release_index "$_lrc_repo" 2>/dev/null || true)
+    [ -n "$_lrc_idx" ] || continue
+    while IFS="$(printf '\t')" read -r _lrc_tag _lrc_pre _lrc_assets; do
+      [ -n "$_lrc_tag" ] || continue
+      case "$_lrc_ch" in
+        stable)     [ "$_lrc_pre" = "false" ] || continue ;;
+        prerelease) : ;;
+        *)          continue ;;
+      esac
+      is_semver "$_lrc_tag" || continue
+      if [ "$_lrc_ch" = "stable" ]; then
+        # stable channel excludes tags carrying a prerelease identifier
+        case "$_lrc_tag" in
+          *-*[!0-9]*) continue ;;
+          *-*) continue ;;
+        esac
+      fi
+      if [ "$_lrc_need" -eq 1 ]; then
+        _lrc_want=$(asset_name_for "${_lrc_tag#v}" "$_lrc_os" "$_lrc_arch")
+        case ",$_lrc_assets," in
+          *",$_lrc_want,"*) : ;;
+          *) continue ;;
+        esac
+      fi
+      # mirror repo preferred on ties (it carries manifests for all platforms)
+      if [ -z "$_lrc_best_tag" ] || semver_gt "${_lrc_tag#v}" "${_lrc_best_tag#v}"; then
+        _lrc_best_tag=$_lrc_tag; _lrc_best_repo=$_lrc_repo
+        _lrc_best_pre=$_lrc_pre; _lrc_best_assets=$_lrc_assets
+      fi
+    done <<EOF
+$_lrc_idx
+EOF
+  done
+  [ -n "$_lrc_best_tag" ] || return 1
+  printf '%s\t%s\t%s\t%s\n' "$_lrc_best_repo" "$_lrc_best_tag" "$_lrc_best_pre" "$_lrc_best_assets"
+}
+
+# ------------------------------------------------------------ source builds
+source_commit_sha() { # repo ref → sha (40) or empty
+  _scs_j=$(gh_api "/repos/$1/commits/$2" 2>/dev/null || true)
+  [ -n "$_scs_j" ] || return 1
+  # handles BOTH pretty (`"sha": "…"`) and compact (`"sha":"…"`) JSON —
+  # GitHub responses alternate between the two formats
+  printf '%s' "$_scs_j" | awk '
+    match($0, /"sha": ?"[0-9a-f]+"/) {
+      s = substr($0, RSTART, RLENGTH)
+      sub(/^"sha": ?"/, "", s)
+      sub(/"$/, "", s)
+      if (length(s) >= 32) { print s; exit }
+    }'
+}
+
+# build_from_source <ref> <stage-dir>
+# → stages <stage>/pooria-src-<os>-<arch>/{por,...} and writes the resolved
+# version into <stage>/.built-version (never via stdout: callers capture it).
+build_from_source() {
+  _bs_ref=$1; _bs_stage=$2
+  require_downloader
+  have make || die_c 8 "building from source requires 'make' (and a C compiler). Install build tools first."
+  if ! have cc && ! have gcc && ! have clang; then
+    die_c 8 "building from source requires a C compiler (cc, gcc, or clang)."
+  fi
+  _bs_sha=$(source_commit_sha "$POORIA_SOURCE_REPO" "$_bs_ref" || true)
+  if [ -n "$_bs_sha" ]; then
+    _bs_url="$POORIA_Codeload/$POORIA_SOURCE_REPO/tar.gz/$_bs_sha"
+  else
+    _bs_url="$POORIA_Codeload/$POORIA_SOURCE_REPO/tar.gz/refs/heads/$_bs_ref"
+    warn "could not resolve '$_bs_ref' to a commit — building from the moving ref"
+  fi
+  info "downloading source: $POORIA_SOURCE_REPO@${_bs_sha:-$_bs_ref}"
+  _bs_tar="$_bs_stage/.src.tar.gz"
+  download "$_bs_url" "$_bs_tar" || die_c 3 "source download failed: $_bs_url"
+  _bs_root="$_bs_stage/.src"
+  mkdir -p "$_bs_root"
+  tar -xzf "$_bs_tar" -C "$_bs_root" 2>/dev/null || die_c 4 "source archive extraction failed"
+  rm -f "$_bs_tar"
+  _bs_dir=$(find "$_bs_root" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+  [ -n "$_bs_dir" ] || die_c 4 "source archive layout unexpected"
+  ( cd "$_bs_dir" && make ) > "$_bs_stage/build.log" 2>&1 || {
+    err "source build failed — last lines of the build log:"
+    tail -n 20 "$_bs_stage/build.log" >&2 || true
+    exit 8
+  }
+  [ -f "$_bs_dir/por" ] || die_c 8 "build finished but ./por was not produced"
+  # stage the release layout: <top>/por, README, lib, …
+  _bs_top="pooria-src-$(host_os)-$(host_arch)"
+  mkdir -p "$_bs_stage/$_bs_top"
+  for _bs_item in por README.md LICENSE lib examples docs; do
+    [ -e "$_bs_dir/$_bs_item" ] && cp -R "$_bs_dir/$_bs_item" "$_bs_stage/$_bs_top/" 2>/dev/null || true
+  done
+  {
+    printf 'source-repo=%s\n' "$POORIA_SOURCE_REPO"
+    printf 'source-ref=%s\n' "$_bs_ref"
+    printf 'source-sha=%s\n' "${_bs_sha:-unknown}"
+  } > "$_bs_stage/$_bs_top/.pooria-source"
+  rm -rf "$_bs_root"
+  # resolve the final display version: <por-version>+src.<sha7>
+  _bs_porv=$("$_bs_stage/$_bs_top/por" version 2>/dev/null | head -n 1 | tr -d '\r' || true)
+  _bs_porv=$(printf '%s' "$_bs_porv" | grep -Eo '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1 || true)
+  [ -n "$_bs_porv" ] || _bs_porv="0.0.0"
+  if [ "$_bs_sha" != unknown ] && [ -n "$_bs_sha" ]; then
+    printf '%s+src.%s\n' "$_bs_porv" "$(printf '%.7s' "$_bs_sha")"
+  else
+    printf '%s+src.%s\n' "$_bs_porv" "$(printf '%s' "$_bs_ref" | sed 's/[^A-Za-z0-9]//g' | cut -c1-7)"
+  fi > "$_bs_stage/.built-version"
+}
+
+por_version_of() { # dir → version string or empty
+  _pvo_d=$1
+  [ -x "$_pvo_d/por" ] || return 1
+  _pvo_v=$("$_pvo_d/por" version 2>/dev/null | head -n 1 | tr -d '\r' || true)
+  [ -n "$_pvo_v" ] || _pvo_v=$("$_pvo_d/por" --version 2>/dev/null | head -n 1 | tr -d '\r' || true)
+  printf '%s\n' "$_pvo_v"
+}
+
+health_check_toolchain() { # dir
+  _hc_d=$1
+  if [ ! -x "$_hc_d/por" ]; then
+    err "health check failed: no executable 'por' in $_hc_d"
+    return 1
+  fi
+  _hc_out=$("$_hc_d/por" version 2>/dev/null) || \
+  _hc_out=$("$_hc_d/por" --version 2>/dev/null) || {
+    err "health check failed: 'por version' did not run in $_hc_d (wrong architecture or truncated binary?)"
+    return 1
+  }
+  debug "health check output: $_hc_out"
+  return 0
+}
+
+# ------------------------------------------------------------------- shims
+write_shims() {
+  _ws_bin="$POORIA_HOME/bin"
+  mkdir -p "$_ws_bin"
+  # por — dynamic shim that follows the active version
+  cat > "$_ws_bin/por" <<'SHIM'
+#!/bin/sh
+# POORIA shim generated by pooriaup — do not edit (run: pooriaup use <version>)
+POORIA_HOME="${POORIA_HOME:-$HOME/.pooria}"
+if [ ! -f "$POORIA_HOME/active" ]; then
+  echo "pooriaup: no active POORIA version. Run: pooriaup install" >&2
+  exit 127
+fi
+ver=$(cat "$POORIA_HOME/active")
+exe="$POORIA_HOME/versions/$ver/por"
+if [ ! -x "$exe" ]; then
+  echo "pooriaup: active version '$ver' is missing or broken. Run: pooriaup doctor" >&2
+  exit 127
+fi
+exec "$exe" "$@"
+SHIM
+  chmod 0755 "$_ws_bin/por"
+  # component shims (one per installed component binary)
+  if [ -d "$POORIA_HOME/components" ]; then
+    for _ws_cdir in "$POORIA_HOME/components"/*; do
+      [ -d "$_ws_cdir" ] || continue
+      for _ws_cb in "$_ws_cdir"/*; do
+        [ -f "$_ws_cb" ] || continue
+        [ -x "$_ws_cb" ] || continue
+        _ws_cn=$(basename "$_ws_cb")
+        case "$_ws_cn" in *.ps1|*.cmd|*.bat|*.txt|*.md|*.json) continue ;; esac
+        printf '#!/bin/sh\n# pooriaup component shim\nexec "%s" "$@"\n' "$_ws_cb" > "$_ws_bin/$_ws_cn"
+        chmod 0755 "$_ws_bin/$_ws_cn"
+      done
+    done
+  fi
+}
+
+# --------------------------------------------------------------- PATH config
+path_marker_begin='# >>> pooriaup >>>'
+path_marker_end='# <<< pooriaup <<<'
+
+path_block_for_home() { # POSIX shells — plain export line
+  printf '%s\nexport PATH="%s/bin:$PATH"\n%s\n' \
+    "$path_marker_begin" "${1:-$POORIA_HOME}" "$path_marker_end"
+}
+
+rc_files_for_shell() {
+  case "${SHELL:-}" in
+    */zsh)   printf '%s\n' "$HOME/.zshrc" ;;
+    */bash)  printf '%s\n' "$HOME/.bashrc" "$HOME/.bash_profile" ;;
+    */fish)  printf '%s\n' "$HOME/.config/fish/config.fish" ;;
+    */ksh)   printf '%s\n' "$HOME/.kshrc" ;;
+    *)       printf '%s\n' "$HOME/.profile" "$HOME/.bashrc" ;;
+  esac
+}
+
+path_contains_home_bin() {
+  case ":$PATH:" in
+    *":$POORIA_HOME/bin:"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+_path_write_block() { # file — remove any old block, append a fresh one
+  _pwb_f=$1; _pwb_h=$2
+  mkdir -p "$(dirname "$_pwb_f")" 2>/dev/null || true
+  [ -f "$_pwb_f" ] || : > "$_pwb_f"
+  if grep -qF "$path_marker_begin" "$_pwb_f" 2>/dev/null; then
+    _pwb_tmp="$_pwb_f.tmp.$$"
+    awk -v b="$path_marker_begin" -v e="$path_marker_end" '
+      $0 == b { skip = 1; next }
+      $0 == e { skip = 0; next }
+      !skip { print }
+    ' "$_pwb_f" > "$_pwb_tmp" && mv -f "$_pwb_tmp" "$_pwb_f"
+  fi
+  case "$_pwb_f" in
+    */fish/config.fish)
+      {
+        printf '\n%s\n' "$path_marker_begin"
+        printf 'fish_add_path "%s/bin"\n' "$_pwb_h"
+        printf '%s\n' "$path_marker_end"
+      } >> "$_pwb_f"
+      ;;
+    *)
+      {
+        printf '\n%s\n' "$path_marker_begin"
+        printf 'export PATH="%s/bin:$PATH"\n' "$_pwb_h"
+        printf '%s\n' "$path_marker_end"
+      } >> "$_pwb_f"
+      ;;
+  esac
+}
+
+path_modify() {
+  _pm_targets=$( { rc_files_for_shell; printf '%s\n' "$HOME/.profile"; } | sort -u)
+  while IFS= read -r _pm_f; do
+    [ -n "$_pm_f" ] || continue
+    if [ -f "$_pm_f" ] && grep -qF "$POORIA_HOME/bin" "$_pm_f" 2>/dev/null && \
+       grep -qF "$path_marker_begin" "$_pm_f" 2>/dev/null; then
+      # refresh content in case POORIA_HOME changed
+      _path_write_block "$_pm_f" "$POORIA_HOME"
+      debug "PATH block refreshed in $_pm_f"
+      continue
+    fi
+    _path_write_block "$_pm_f" "$POORIA_HOME"
+    info "PATH added to $_pm_f"
+  done <<EOF
+$_pm_targets
+EOF
+}
+
+path_unmodify() {
+  _pu_targets=$(printf '%s\n%s\n%s\n' "$HOME/.profile" "$HOME/.bashrc" "$HOME/.zshrc" | sort -u)
+  [ -f "$HOME/.config/fish/config.fish" ] && \
+    _pu_targets=$(printf '%s\n%s\n' "$_pu_targets" "$HOME/.config/fish/config.fish")
+  [ -f "$HOME/.bash_profile" ] && \
+    _pu_targets=$(printf '%s\n%s\n' "$_pu_targets" "$HOME/.bash_profile")
+  while IFS= read -r _pu_f; do
+    [ -f "$_pu_f" ] || continue
+    if grep -qF "$path_marker_begin" "$_pu_f" 2>/dev/null; then
+      _pu_tmp="$_pu_f.tmp.$$"
+      awk -v b="$path_marker_begin" -v e="$path_marker_end" '
+        $0 == b { skip = 1; next }
+        $0 == e { skip = 0; next }
+        !skip { print }
+      ' "$_pu_f" > "$_pu_tmp" && mv -f "$_pu_tmp" "$_pu_f"
+      info "PATH block removed from $_pu_f"
+    fi
+  done <<EOF
+$_pu_targets
+EOF
+}
+
+# ------------------------------------------------------------------ resolve
+# Resolution strategy (first hit wins):
+#   1. --offline bundle / POORIA_DIST_BASE static mirror
+#   2. GitHub Releases prebuilt assets (mirror repo, then official repo)
+#   3. source build (unless --no-build / POORIA_NO_BUILD)
+#
+# resolve_install_spec <want|latest> <channel> <os> <arch> <from_source 0/1> <ref>
+# → globals RES_MODE=mirror|release|source, RES_VERSION, RES_TAG, RES_REPO,
+#   RES_ASSET_URL, RES_MANIFEST_URL, RES_REF
+
+RES_MODE=""; RES_VERSION=""; RES_TAG=""; RES_REPO=""
+RES_ASSET_URL=""; RES_MANIFEST_URL=""; RES_REF=""
+
+resolve_install_spec() {
+  _rs_want=$1; _rs_ch=$2; _rs_os=$3; _rs_arch=$4; _rs_fs=$5; _rs_ref=$6
+  RES_MODE=""; RES_VERSION=""; RES_TAG=""; RES_REPO=""
+  RES_ASSET_URL=""; RES_MANIFEST_URL=""; RES_REF=""
+
+  # ---- explicit source build requested?
+  if [ "$_rs_fs" -eq 1 ] || [ -n "$POORIA_FROM_SOURCE" ]; then
+    RES_MODE=source
+    RES_REF=${_rs_ref:-main}
+    RES_VERSION=src
+    return 0
+  fi
+
+  # ---- 1) static dist base (mirror or offline bundle)
+  _rs_base=$(dist_base_url)
+  if [ -n "$_rs_base" ]; then
+    if [ "$_rs_want" = latest ]; then
+      _rs_cv=$(dist_stdout "channel-$_rs_ch.txt" 2>/dev/null | head -n 1 | tr -d '\r\n ' || true)
+      [ -n "$_rs_cv" ] || _rs_cv=$(dist_stdout "versions.txt" 2>/dev/null | head -n 1 | tr -d '\r\n ' || true)
+      [ -n "$_rs_cv" ] || die_c 3 "dist base $_rs_base has no channel-$_rs_ch.txt / versions.txt"
+      _rs_want=$_rs_cv
+    fi
+    _rs_want=$(normalize_version "$_rs_want")
+    _rs_asset=$(asset_name_for "$_rs_want" "$_rs_os" "$_rs_arch")
+    _rs_mf=$(manifest_name_for "$_rs_want" "$_rs_os" "$_rs_arch")
+    if dist_is_local; then
+      [ -f "$_rs_base/$_rs_asset" ] || \
+        die_c 5 "no asset '$_rs_asset' in dist directory $_rs_base (platform $_rs_os-$_rs_arch)"
+    else
+      http_probe "$_rs_base/$_rs_asset" || \
+        die_c 5 "no asset '$_rs_asset' in dist base $_rs_base (platform $_rs_os-$_rs_arch)"
+    fi
+    RES_MODE=mirror
+    RES_VERSION=$_rs_want
+    RES_TAG=$_rs_want
+    RES_ASSET_URL="$_rs_base/$_rs_asset"
+    RES_MANIFEST_URL="$_rs_base/$_rs_mf"
+    return 0
+  fi
+
+  # ---- 2) GitHub Releases
+  if [ -n "$_rs_want" ] && [ "$_rs_want" != latest ]; then
+    _rs_want=$(normalize_version "$_rs_want")
+    _rs_found=0
+    for _rs_cand in $(tag_candidates "$_rs_want"); do
+      if _rs_line=$(find_release_by_tag "$_rs_cand"); then
+        RES_REPO=$(printf '%s' "$_rs_line" | cut -f1)
+        RES_TAG=$(printf '%s' "$_rs_line" | cut -f2)
+        _rs_assets=$(printf '%s' "$_rs_line" | cut -f4)
+        _rs_found=1
+        break
+      fi
+    done
+    if [ "$_rs_found" -eq 1 ]; then
+      _rs_asset=$(asset_name_for "$_rs_want" "$_rs_os" "$_rs_arch")
+      case ",$_rs_assets," in
+        *",$_rs_asset,"*)
+          RES_MODE=release
+          RES_VERSION=$_rs_want
+          RES_ASSET_URL="$POORIA_GITHUB/$RES_REPO/releases/download/$RES_TAG/$_rs_asset"
+          RES_MANIFEST_URL="$POORIA_GITHUB/$RES_REPO/releases/download/$RES_TAG/$(manifest_name_for "$_rs_want" "$_rs_os" "$_rs_arch")"
+          return 0
+          ;;
+        *)
+          if [ "${POORIA_NO_BUILD:-}" = 1 ]; then
+            die_c 5 "release $RES_TAG has no prebuilt asset for $_rs_os-$_rs_arch (and source builds are disabled)"
+          fi
+          warn "release $RES_TAG has no prebuilt asset for $_rs_os-$_rs_arch — falling back to a source build"
+          RES_MODE=source; RES_REF=$RES_TAG; RES_VERSION=src
+          return 0
+          ;;
+      esac
+    fi
+    # no release found for this version: fall through to a source build at that ref
+    if [ "${POORIA_NO_BUILD:-}" != 1 ]; then
+      warn "no GitHub release found for version $_rs_want — falling back to a source build at ref '$_rs_want'"
+      RES_MODE=source; RES_REF=$_rs_want; RES_VERSION=src
+      return 0
+    fi
+    die_c 7 "version $_rs_want is not published as a release (and source builds are disabled)"
+  fi
+
+  # latest for channel
+  if _rs_line=$(latest_release_for_channel "$_rs_ch" "$_rs_os" "$_rs_arch" 1); then
+    RES_REPO=$(printf '%s' "$_rs_line" | cut -f1)
+    RES_TAG=$(printf '%s' "$_rs_line" | cut -f2)
+    RES_MODE=release
+    RES_VERSION=${RES_TAG#v}
+    RES_ASSET_URL="$POORIA_GITHUB/$RES_REPO/releases/download/$RES_TAG/$(asset_name_for "$RES_VERSION" "$_rs_os" "$_rs_arch")"
+    RES_MANIFEST_URL="$POORIA_GITHUB/$RES_REPO/releases/download/$RES_TAG/$(manifest_name_for "$RES_VERSION" "$_rs_os" "$_rs_arch")"
+    return 0
+  fi
+
+  # ---- 3) source build fallback
+  if [ "${POORIA_NO_BUILD:-}" = 1 ]; then
+    die_c 5 "no prebuilt $_rs_ch release for $_rs_os-$_rs_arch (source builds disabled with --no-build)"
+  fi
+  info "no prebuilt $_rs_ch toolchain release found for $_rs_os-$_rs_arch — will build from source"
+  RES_MODE=source
+  RES_REF=$(_default_source_ref "$_rs_ch")
+  RES_VERSION=src
+}
+
+_default_source_ref() { # channel → ref (tag of latest release, else main)
+  _dsr_line=$(latest_release_for_channel "$1" "$(host_os)" "$(host_arch)" 0 2>/dev/null || true)
+  if [ -n "$_dsr_line" ]; then
+    printf '%s\n' "$(printf '%s' "$_dsr_line" | cut -f2)"
+    return 0
+  fi
+  printf 'main\n'
+}
+
+# ------------------------------------------------------------------ install
+do_install() { # want ch os arch from_source ref reinstall modify_path components
+  _di_want=$1; _di_ch=$2; _di_os=$3; _di_arch=$4; _di_fs=$5
+  _di_ref=$6; _di_re=$7; _di_mp=$8; _di_comps=$9
+
+  home_init
+  lock_acquire
+  staging_clean
+
+  begin_steps 6
+  step_next "Resolving POORIA ($_di_ch) for $_di_os-$_di_arch"
+  resolve_install_spec "$_di_want" "$_di_ch" "$_di_os" "$_di_arch" "$_di_fs" "$_di_ref"
+  debug "mode=$RES_MODE version=$RES_VERSION tag=$RES_TAG repo=$RES_REPO"
+
+  _di_final=$RES_VERSION
+  [ "$RES_MODE" = source ] && _di_final=""   # determined after the build
+
+  if [ -n "$_di_final" ] && is_installed "$_di_final" && [ "$_di_re" -eq 0 ]; then
+    ok "POORIA $_di_final is already installed"
+    if [ -z "$(active_version)" ]; then
+      set_active "$_di_final"; history_push "$_di_final"
+      write_shims
+      [ "$_di_mp" -eq 1 ] && path_modify
+      ok "activated $_di_final"
+    fi
+    settings_set channel "$_di_ch"
+    printf '%s\n' "$_di_ch" > "$POORIA_HOME/cache/channel"
+    if [ -n "$_di_comps" ]; then
+      install_components "$_di_comps" "$_di_final" "$_di_ch"
+    fi
+    lock_release
+    return 0
+  fi
+
+  _di_stage="$POORIA_HOME/staging/inst.$$"
+  rm -rf "$_di_stage"; mkdir -p "$_di_stage"
+
+  if [ "$RES_MODE" = source ]; then
+    step_next "Building POORIA from source (ref ${_di_ref:-$RES_REF})"
+    build_from_source "${_di_ref:-$RES_REF}" "$_di_stage" || { rm -rf "$_di_stage"; lock_release; exit 8; }
+    _di_top=$(find "$_di_stage" -mindepth 1 -maxdepth 1 -type d -name 'pooria-*' | head -n 1)
+    [ -n "$_di_top" ] || { rm -rf "$_di_stage"; lock_release; die_c 8 "internal: staged source build missing"; }
+    _di_final=$(cat "$_di_stage/.built-version" 2>/dev/null || echo "")
+    [ -n "$_di_final" ] || { rm -rf "$_di_stage"; lock_release; die_c 8 "internal: built version unknown"; }
+    if is_installed "$_di_final" && [ "$_di_re" -eq 0 ]; then
+      ok "POORIA $_di_final already installed"
+      rm -rf "$_di_stage"; lock_release
+      return 0
+    fi
+    _di_stage_top=$_di_top
+  else
+    _di_asset=$(basename "$RES_ASSET_URL")
+    step_next "Downloading $_di_asset"
+    if ! download "$RES_ASSET_URL" "$_di_stage/$_di_asset"; then
+      rm -rf "$_di_stage"; lock_release
+      die_c 3 "download failed: $RES_ASSET_URL"
+    fi
+
+    step_next "Verifying SHA-256 checksum"
+    _di_mf=""
+    if download "$RES_MANIFEST_URL" "$_di_stage/$(basename "$RES_MANIFEST_URL")" 2>/dev/null; then
+      _di_mf="$_di_stage/$(basename "$RES_MANIFEST_URL")"
+    else
+      debug "no manifest at $RES_MANIFEST_URL"
+    fi
+    if [ ! -f "$_di_stage/$_di_asset.sha256" ]; then
+      download "$RES_ASSET_URL.sha256" "$_di_stage/$_di_asset.sha256" 2>/dev/null || true
+    fi
+    verify_artifact "$_di_stage/$_di_asset" "$_di_mf" "$_di_asset"
+    if [ -n "$_di_mf" ] && [ -f "$_di_mf" ]; then
+      _di_mv=$(manifest_get "$_di_mf" version)
+      _di_mo=$(manifest_get "$_di_mf" os)
+      _di_ma=$(manifest_get "$_di_mf" arch)
+      [ -z "$_di_mv" ] || [ "$_di_mv" = "$RES_VERSION" ] || warn "manifest version $_di_mv != resolved $RES_VERSION"
+      [ -z "$_di_mo" ] || [ "$_di_mo" = "$_di_os" ] || die_c 4 "manifest os '$_di_mo' does not match host $_di_os"
+      [ -z "$_di_ma" ] || [ "$_di_ma" = "$_di_arch" ] || die_c 4 "manifest arch '$_di_ma' does not match host $_di_arch"
+    fi
+
+    step_next "Extracting (archive paths validated)"
+    _di_top=$(archive_list_validated "$_di_stage/$_di_asset") || { rm -rf "$_di_stage"; lock_release; exit 4; }
+    extract_validated "$_di_stage/$_di_asset" "$_di_stage/x" "$_di_top" || { rm -rf "$_di_stage"; lock_release; exit 4; }
+    _di_stage_top="$_di_stage/x/$_di_top"
+    # persist release metadata (+ manifest copy for component resolution)
+    {
+      printf 'version=%s\n' "$RES_VERSION"
+      printf 'tag=%s\n' "$RES_TAG"
+      printf 'repo=%s\n' "$RES_REPO"
+      printf 'os=%s\n' "$_di_os"
+      printf 'arch=%s\n' "$_di_arch"
+      printf 'channel=%s\n' "$_di_ch"
+      printf 'installed-at=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date)"
+      [ -n "$_di_mf" ] && [ -f "$_di_mf" ] && printf 'manifest-sha256=%s\n' "$(sha256_of "$_di_mf")"
+    } > "$_di_stage_top/.pooria-release"
+    [ -n "$_di_mf" ] && [ -f "$_di_mf" ] && cp "$_di_mf" "$_di_stage_top/.manifest"
+  fi
+
+  step_next "Health check"
+  if ! health_check_toolchain "$_di_stage_top"; then
+    err "installation aborted — the staged toolchain failed its health check"
+    rm -rf "$_di_stage"
+    lock_release
+    exit 8
+  fi
+
+  # commit: atomic move into versions/
+  _di_dest=$(version_dir "$_di_final")
+  if [ -d "$_di_dest" ]; then
+    if [ "$_di_re" -ne 1 ]; then
+      rm -rf "$_di_stage"; lock_release
+      die_c 1 "version $_di_final already exists (use --reinstall)"
+    fi
+    rm -rf "$_di_dest"
+  fi
+  mkdir -p "$(dirname "$_di_dest")"
+  if ! mv "$_di_stage_top" "$_di_dest"; then
+    rm -rf "$_di_stage"; lock_release
+    die_c 1 "cannot move toolchain into $_di_dest"
+  fi
+  if [ "$RES_MODE" = source ]; then
+    {
+      printf 'version=%s\n' "$_di_final"
+      printf 'source-repo=%s\n' "$POORIA_SOURCE_REPO"
+      printf 'source-ref=%s\n' "${_di_ref:-$RES_REF}"
+      printf 'source-sha=%s\n' "$(manifest_get "$_di_dest/.pooria-source" source-sha unknown)"
+      printf 'os=%s\n' "$_di_os"
+      printf 'arch=%s\n' "$_di_arch"
+      printf 'channel=%s\n' "$_di_ch"
+      printf 'installed-at=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date)"
+      printf 'built-from-source=1\n'
+    } > "$_di_dest/.pooria-release"
+  fi
+  rm -rf "$_di_stage"
+
+  step_next "Activating $_di_final and configuring PATH"
+  set_active "$_di_final"
+  history_push "$_di_final"
+  write_shims
+  [ "$_di_mp" -eq 1 ] && path_modify
+  settings_set channel "$_di_ch"
+  printf '%s\n' "$_di_ch" > "$POORIA_HOME/cache/channel"
+  ok "POORIA $_di_final installed → $_di_dest"
+  if ! path_contains_home_bin; then
+    warn "$POORIA_HOME/bin is not on PATH in this shell — restart your shell or run: . \$HOME/.profile"
+  fi
+
+  if [ -n "$_di_comps" ]; then
+    install_components "$_di_comps" "$_di_final" "$_di_ch"
+  fi
+
+  lock_release
+}
+
+# -------------------------------------------------------------------- update
+cmd_update() {
+  _cu_want=latest; _cu_check=0; _cu_ch=$(settings_get channel stable)
+  _cu_mp=1; _cu_comps=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --check) _cu_check=1; shift ;;
+      --channel) _cu_ch=$2; shift 2 ;;
+      --no-modify-path) _cu_mp=0; shift ;;
+      --components) _cu_comps=$2; shift 2 ;;
+      -*) die_c 2 "update: unknown option $1" ;;
+      *) _cu_want=$1; shift ;;
+    esac
+  done
+  _cu_os=$(host_os); _cu_arch=$(host_arch)
+  require_supported_platform "$_cu_os" "$_cu_arch"
+  home_init
+  _cu_active=$(active_version)
+
+  if [ "$_cu_check" -eq 1 ]; then
+    _cu_latest=$(_resolve_latest_version "$_cu_ch" "$_cu_os" "$_cu_arch" || true)
+    if [ -n "$_cu_latest" ] && { [ -z "$_cu_active" ] || [ "$_cu_latest" != "$_cu_active" ]; }; then
+      printf 'update available: %s (channel %s)\n' "$_cu_latest" "$_cu_ch"
+      return 0
+    fi
+    printf 'up to date (active: %s, channel: %s)\n' "${_cu_active:-none}" "$_cu_ch"
+    return 0
+  fi
+
+  if [ -z "$_cu_active" ]; then
+    info "no active version — installing latest $_cu_ch"
+    do_install "$_cu_want" "$_cu_ch" "$_cu_os" "$_cu_arch" 0 "" 0 "$_cu_mp" "$_cu_comps"
+    return $?
+  fi
+
+  if [ "$_cu_want" = latest ]; then
+    _cu_target=$(_resolve_latest_version "$_cu_ch" "$_cu_os" "$_cu_arch" || true)
+    if [ -z "$_cu_target" ]; then
+      warn "could not determine the latest $_cu_ch version (network?) — trying anyway"
+      _cu_target=latest
+    fi
+    if [ "$_cu_target" = "$_cu_active" ]; then
+      ok "already up to date: $_cu_active ($_cu_ch)"
+      _cu_pend=$(settings_get components.pending "")
+      [ -n "$_cu_pend" ] && install_components "$_cu_pend" "$_cu_active" "$_cu_ch"
+      return 0
+    fi
+    _cu_want=$_cu_target
+  fi
+  do_install "$_cu_want" "$_cu_ch" "$_cu_os" "$_cu_arch" 0 "" 0 "$_cu_mp" "$_cu_comps"
+}
+
+# resolve latest concrete version for channel (static dist file or GitHub)
+_resolve_latest_version() { # channel os arch → version
+  _rl_ch=$1; _rl_os=$2; _rl_arch=$3
+  _rl_base=$(dist_base_url)
+  if [ -n "$_rl_base" ]; then
+    _rl_v=$(dist_stdout "channel-$_rl_ch.txt" 2>/dev/null | head -n 1 | tr -d '\r\n ' || true)
+    [ -n "$_rl_v" ] && { printf '%s\n' "$_rl_v"; return 0; }
+  fi
+  if _rl_line=$(latest_release_for_channel "$_rl_ch" "$_rl_os" "$_rl_arch" 1); then
+    printf '%s\n' "$(printf '%s' "$_rl_line" | cut -f2 | sed 's/^v//')"
+    return 0
+  fi
+  return 1
+}
+
+# ---------------------------------------------------------------- auto check
+maybe_auto_check() { # — never fatal, never slow
+  [ -n "$POORIA_NO_AUTO_CHECK" ] && return 0
+  [ "$(settings_get auto-check true)" = true ] || return 0
+  [ -f "$POORIA_HOME/cache/channel" ] || return 0
+  _mac_last=$(settings_get last-check 0)
+  _mac_now=$(now_epoch)
+  [ $((_mac_now - _mac_last)) -lt "$POORIA_CHECK_INTERVAL" ] && return 0
+  settings_set last-check "$_mac_now"
+  _mac_ch=$(settings_get channel stable)
+  _mac_latest=$(_resolve_latest_version "$_mac_ch" "$(host_os)" "$(host_arch)" 2>/dev/null || true)
+  [ -n "$_mac_latest" ] || return 0
+  settings_set "latest-$_mac_ch" "$_mac_latest"
+  _mac_active=$(active_version)
+  if [ -n "$_mac_active" ] && [ "$_mac_latest" != "$_mac_active" ]; then
+    printf '%supdates available:%s POORIA %s → %s (run: pooriaup update)\n' \
+      "$C_YEL" "$C_OFF" "$_mac_active" "$_mac_latest" >&2
+  fi
+  return 0
+}
+
+# --------------------------------------------------------------------- list
+cmd_list() {
+  home_init
+  _cl_os=$(host_os); _cl_arch=$(host_arch)
+  _cl_ch=$(settings_get channel stable)
+  printf 'POORIA versions (%s-%s), channel %s:\n' "$_cl_os" "$_cl_arch" "$_cl_ch"
+  _cl_active=$(active_version)
+  _cl_any=0
+  if [ -d "$POORIA_HOME/versions" ]; then
+    for _cl_d in "$POORIA_HOME/versions"/*; do
+      [ -d "$_cl_d" ] || continue
+      _cl_v=$(basename "$_cl_d")
+      _cl_any=1
+      _cl_mark="  "
+      [ "$_cl_v" = "$_cl_active" ] && _cl_mark="* "
+      _cl_extra=""
+      if [ -f "$_cl_d/.pooria-release" ] && \
+         [ -n "$(manifest_get "$_cl_d/.pooria-release" built-from-source '')" ]; then
+        _cl_extra=" (source build)"
+      fi
+      printf '  %s%s%s\n' "$_cl_mark" "$_cl_v" "$_cl_extra"
+    done
+  fi
+  [ "$_cl_any" -eq 1 ] || printf '  (none — run: pooriaup install)\n'
+  if [ -n "$_cl_active" ]; then
+    printf 'active: %s\n' "$_cl_active"
+  else
+    printf 'active: (none)\n'
+  fi
+
+  # components
+  _cl_c=""
+  for _cl_cd in "$POORIA_HOME/components"/*; do
+    [ -d "$_cl_cd" ] || continue
+    _cl_c="$_cl_c $(basename "$_cl_cd")"
+  done
+  [ -n "$_cl_c" ] && printf 'components:%s\n' "$_cl_c"
+
+  # latest available (non-fatal)
+  _cl_latest=$(_resolve_latest_version "$_cl_ch" "$_cl_os" "$_cl_arch" 2>/dev/null || true)
+  if [ -n "$_cl_latest" ]; then
+    printf 'latest %s: %s\n' "$_cl_ch" "$_cl_latest"
+    if [ -n "$_cl_active" ] && [ "$_cl_latest" != "$_cl_active" ]; then
+      printf '  → run: pooriaup update\n'
+    fi
+  fi
+  maybe_auto_check
+  return 0
+}
+
+# ----------------------------------------------------------------------- use
+cmd_use() {
+  _cu2_target=${1:-}
+  [ -n "$_cu2_target" ] || die_c 2 "usage: pooriaup use <version>"
+  _cu2_target=$(normalize_version "$_cu2_target")
+  home_init
+  is_installed "$_cu2_target" || die_c 7 "version $_cu2_target is not installed (see: pooriaup list)"
+  set_active "$_cu2_target"
+  history_push "$_cu2_target"
+  write_shims
+  health_check_toolchain "$(version_dir "$_cu2_target")" || \
+    warn "health check reported a problem for $_cu2_target — run: pooriaup doctor"
+  ok "now using POORIA $_cu2_target"
+}
+
+# ------------------------------------------------------------------ rollback
+cmd_rollback() {
+  home_init
+  _cr_active=$(active_version)
+  [ -n "$_cr_active" ] || die_c 7 "no active version to roll back from"
+  _cr_prev=$(history_prev)
+  [ -n "$_cr_prev" ] || die_c 7 "no previous version recorded — nothing to roll back to"
+  is_installed "$_cr_prev" || die_c 7 "previous version $_cr_prev is no longer installed (uninstalled?)"
+  cmd_use "$_cr_prev"
+  ok "rolled back: ${_cr_active} → $_cr_prev"
+}
+
+# ---------------------------------------------------------------- uninstall
+_remove_version() {
+  _rv_d=$(version_dir "$1")
+  [ -d "$_rv_d" ] || return 0
+  rm -rf "$_rv_d" || { warn "failed to remove $_rv_d"; return 1; }
+}
+
+newest_installed() {
+  _ni_best=""
+  for _ni_d in "$POORIA_HOME/versions"/*; do
+    [ -d "$_ni_d" ] || continue
+    _ni_v=$(basename "$_ni_d")
+    if [ -z "$_ni_best" ] || semver_gt "$_ni_v" "$_ni_best"; then
+      _ni_best=$_ni_v
+    fi
+  done
+  printf '%s\n' "$_ni_best"
+}
+
+purge_everything() {
+  path_unmodify
+  lock_acquire
+  rm -rf "$POORIA_HOME/versions" "$POORIA_HOME/bin" "$POORIA_HOME/staging" \
+         "$POORIA_HOME/cache" "$POORIA_HOME/components" "$POORIA_HOME/history" \
+         "$POORIA_HOME/log" "$POORIA_HOME/settings.conf" "$POORIA_HOME/active" \
+         "$POORIA_HOME/lock" 2>/dev/null || true
+  lock_release
+  ok "POORIA fully removed from $POORIA_HOME (PATH entries cleaned)"
+  info "reinstall any time with: curl -sSf <install.sh URL> | sh"
+}
+
+cmd_uninstall() {
+  _cu3_target=""; _cu3_all=0; _cu3_purge=0; _cu3_force=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --all) _cu3_all=1; shift ;;
+      --purge) _cu3_purge=1; shift ;;
+      --force) _cu3_force=1; shift ;;
+      -*) die_c 2 "uninstall: unknown option $1" ;;
+      *) _cu3_target=$1; shift ;;
+    esac
+  done
+  home_init
+
+  if [ "$_cu3_purge" -eq 1 ] && [ -z "$_cu3_target" ] && [ "$_cu3_all" -eq 0 ]; then
+    purge_everything
+    return 0
+  fi
+
+  lock_acquire
+
+  if [ "$_cu3_all" -eq 1 ]; then
+    for _cu3_d in "$POORIA_HOME/versions"/*; do
+      [ -d "$_cu3_d" ] || continue
+      _remove_version "$(basename "$_cu3_d")"
+    done
+    rm -f "$POORIA_HOME/active"
+    if [ "$_cu3_purge" -eq 1 ]; then
+      lock_release
+      purge_everything
+      return 0
+    fi
+    path_unmodify
+    ok "all POORIA versions removed (pooriaup itself kept — use --purge for a full cleanup)"
+    lock_release
+    return 0
+  fi
+
+  [ -n "$_cu3_target" ] || { lock_release; die_c 2 "usage: pooriaup uninstall <version>|--all [--purge]"; }
+  _cu3_target=$(normalize_version "$_cu3_target")
+  if ! is_installed "$_cu3_target"; then
+    lock_release
+    die_c 7 "version $_cu3_target is not installed"
+  fi
+  _remove_version "$_cu3_target"
+
+  _cu3_active=$(active_version)
+  if [ "$_cu3_active" = "$_cu3_target" ]; then
+    _cu3_next=$(newest_installed)
+    if [ -n "$_cu3_next" ]; then
+      set_active "$_cu3_next"; write_shims
+      ok "active version removed — switched to $_cu3_next"
+    else
+      rm -f "$POORIA_HOME/active"
+      warn "no versions left — POORIA is no longer active (reinstall with: pooriaup install)"
+    fi
+  fi
+  ok "uninstalled $_cu3_target"
+  lock_release
+}
+
+# ----------------------------------------------------------------- components
+# Optional components are declared in the release manifest:
+#   component.<name>=available|unavailable
+#   component.<name>.asset=...   component.<name>.sha256=<hex>
+# Until POORIA ships an LSP/debugger build, requesting them records a
+# pending request that future updates fulfil automatically.
+component_names_available() { # manifest-file
+  [ -f "$1" ] || return 0
+  grep -E '^component\.[A-Za-z0-9_-]+=available$' "$1" 2>/dev/null | cut -d= -f1 | cut -d. -f2 || true
+}
+
+install_components() { # csv requested active_version channel
+  _ic_req=$1; _ic_ver=$2; _ic_ch=$3
+  [ -n "$_ic_req" ] || return 0
+  _ic_os=$(host_os); _ic_arch=$(host_arch)
+  _ic_mf="$POORIA_HOME/versions/$_ic_ver/.manifest"
+  if [ ! -f "$_ic_mf" ]; then
+    _ic_base=$(dist_base_url)
+    if [ -n "$_ic_base" ]; then
+      dist_stdout "$(manifest_name_for "$_ic_ver" "$_ic_os" "$_ic_arch")" > "$_ic_mf" 2>/dev/null || rm -f "$_ic_mf"
+    else
+      _ic_repo=$(manifest_get "$POORIA_HOME/versions/$_ic_ver/.pooria-release" repo "$POORIA_MIRROR_REPO")
+      _ic_tag=$(manifest_get "$POORIA_HOME/versions/$_ic_ver/.pooria-release" tag "$_ic_ver")
+      download "$POORIA_GITHUB/$_ic_repo/releases/download/$_ic_tag/$(manifest_name_for "$_ic_ver" "$_ic_os" "$_ic_arch")" "$_ic_mf" 2>/dev/null || rm -f "$_ic_mf"
+    fi
+  fi
+
+  _ic_pend_f=$(mktemp "${TMPDIR:-/tmp}/pooriaup-pending.XXXXXX") || die_c 1 "mktemp failed"
+  _ic_pend=$(settings_get components.pending "")
+  printf '%s\n' "$_ic_pend" | tr ',' '\n' | sed '/^$/d' >> "$_ic_pend_f"
+
+  # iterate the request list without subshell-local state: use a temp list
+  _ic_list_f=$(mktemp "${TMPDIR:-/tmp}/pooriaup-comps.XXXXXX") || die_c 1 "mktemp failed"
+  printf '%s\n' "$_ic_req" | tr ',' '\n' | sed '/^$/d' > "$_ic_list_f"
+  while IFS= read -r _ic_c; do
+    [ -n "$_ic_c" ] || continue
+    _ic_state=$(manifest_get "$_ic_mf" "component.$_ic_c" "")
+    if [ "$_ic_state" = available ]; then
+      _ic_asset=$(manifest_get "$_ic_mf" "component.$_ic_c.asset")
+      _ic_hash=$(manifest_get "$_ic_mf" "component.$_ic_c.sha256")
+      info "installing component '$_ic_c'"
+      _ic_stage="$POORIA_HOME/staging/comp.$$"
+      rm -rf "$_ic_stage"; mkdir -p "$_ic_stage"
+      _ic_dl=0
+      _ic_base=$(dist_base_url)
+      if [ -n "$_ic_base" ]; then
+        if dist_stdout "$_ic_asset" > "$_ic_stage/$_ic_asset" 2>/dev/null; then _ic_dl=1; fi
+      else
+        _ic_repo=$(manifest_get "$POORIA_HOME/versions/$_ic_ver/.pooria-release" repo "$POORIA_MIRROR_REPO")
+        _ic_tag=$(manifest_get "$POORIA_HOME/versions/$_ic_ver/.pooria-release" tag "$_ic_ver")
+        if download "$POORIA_GITHUB/$_ic_repo/releases/download/$_ic_tag/$_ic_asset" "$_ic_stage/$_ic_asset" 2>/dev/null; then
+          _ic_dl=1
+        fi
+      fi
+      if [ "$_ic_dl" -eq 0 ]; then
+        warn "could not download component '$_ic_c' ($_ic_asset)"
+        rm -rf "$_ic_stage"
+        continue
+      fi
+      if [ -z "$_ic_hash" ]; then
+        warn "component '$_ic_c' has no checksum in the manifest — skipping (fail closed)"
+        rm -rf "$_ic_stage"
+        continue
+      fi
+      verify_sha256 "$_ic_stage/$_ic_asset" "$_ic_hash" "component $_ic_c"
+      _ic_top=$(archive_list_validated "$_ic_stage/$_ic_asset") || { rm -rf "$_ic_stage"; continue; }
+      extract_validated "$_ic_stage/$_ic_asset" "$_ic_stage/x" "$_ic_top" || { rm -rf "$_ic_stage"; continue; }
+      mkdir -p "$POORIA_HOME/components/$_ic_c"
+      find "$_ic_stage/x/$_ic_top" -mindepth 1 -maxdepth 1 -exec mv {} "$POORIA_HOME/components/$_ic_c/" \;
+      rm -rf "$_ic_stage"
+      ok "component '$_ic_c' installed"
+      # installed components are no longer pending
+      grep -v -x -F "$_ic_c" "$_ic_pend_f" > "$_ic_pend_f.t" 2>/dev/null || :
+      mv -f "$_ic_pend_f.t" "$_ic_pend_f"
+    else
+      warn "component '$_ic_c' is not available for POORIA $_ic_ver yet (planned — see $POORIA_SOURCE_REPO ROADMAP.md). Recorded as pending; a future update installs it automatically once published."
+      printf '%s\n' "$_ic_c" >> "$_ic_pend_f"
+    fi
+  done < "$_ic_list_f"
+  rm -f "$_ic_list_f"
+
+  _ic_new=$(sort -u "$_ic_pend_f" 2>/dev/null | paste -sd, - 2>/dev/null | sed 's/,$//')
+  rm -f "$_ic_pend_f"
+  settings_set components.pending "${_ic_new:-}"
+  write_shims
+}
+
+cmd_component() {
+  _cc_sub=${1:-list}
+  [ $# -gt 0 ] && shift
+  home_init
+  case "$_cc_sub" in
+    list)
+      _cc_mf="$POORIA_HOME/versions/$(active_version)/.manifest"
+      printf 'components for active version %s:\n' "$(active_version)"
+      if [ -f "$_cc_mf" ]; then
+        component_names_available "$_cc_mf" | while IFS= read -r _cc_c; do
+          [ -n "$_cc_c" ] && printf '  available: %s\n' "$_cc_c"
+        done
+      fi
+      _cc_pend=$(settings_get components.pending '')
+      [ -n "$_cc_pend" ] && printf '  pending:   %s\n' "$_cc_pend"
+      for _cc_d in "$POORIA_HOME/components"/*; do
+        [ -d "$_cc_d" ] || continue
+        printf '  installed: %s\n' "$(basename "$_cc_d")"
+      done
+      printf '  (known optional components: lsp, debugger — availability is declared per release)\n'
+      ;;
+    install)
+      _cc_n=${1:-}
+      [ -n "$_cc_n" ] || die_c 2 "usage: pooriaup component install <name>"
+      _cc_av=$(active_version)
+      [ -n "$_cc_av" ] || die_c 7 "no active version — run: pooriaup install"
+      lock_acquire
+      install_components "$_cc_n" "$_cc_av" "$(settings_get channel stable)"
+      lock_release
+      ;;
+    uninstall)
+      _cc_n=${1:-}
+      [ -n "$_cc_n" ] || die_c 2 "usage: pooriaup component uninstall <name>"
+      [ -d "$POORIA_HOME/components/$_cc_n" ] || die_c 7 "component '$_cc_n' is not installed"
+      lock_acquire
+      rm -rf "$POORIA_HOME/components/$_cc_n"
+      if [ -d "$POORIA_HOME/bin" ]; then
+        for _cc_b in "$POORIA_HOME/bin"/*; do
+          [ -f "$_cc_b" ] || continue
+          grep -q "components/$_cc_n/" "$_cc_b" 2>/dev/null && rm -f "$_cc_b"
+        done
+      fi
+      write_shims
+      lock_release
+      ok "component '$_cc_n' uninstalled"
+      ;;
+    *) die_c 2 "unknown component subcommand: $_cc_sub (list|install|uninstall)" ;;
+  esac
+}
+
+# -------------------------------------------------------------------- doctor
+cmd_doctor() {
+  _cd_fix=0
+  [ "${1:-}" = --fix ] && _cd_fix=1
+  _cd_os=$(host_os); _cd_arch=$(host_arch)
+  _cd_fails=0; _cd_warns=0
+  printf 'pooriaup doctor — checking %s-%s\n' "$_cd_os" "$_cd_arch"
+
+  _cd_report() { # level message [hint]
+    _cdr_lv=$1; _cdr_msg=$2; _cdr_hint=${3:-}
+    case "$_cdr_lv" in
+      ok)   printf '  %sOK%s    %s\n' "$C_GRN" "$C_OFF" "$_cdr_msg" ;;
+      warn) printf '  %sWARN%s  %s\n' "$C_YEL" "$C_OFF" "$_cdr_msg"
+            [ -n "$_cdr_hint" ] && printf '        → %s\n' "$_cdr_hint"
+            _cd_warns=$((_cd_warns + 1)) ;;
+      fail) printf '  %sFAIL%s  %s\n' "$C_RED" "$C_OFF" "$_cdr_msg"
+            [ -n "$_cdr_hint" ] && printf '        → %s\n' "$_cdr_hint"
+            _cd_fails=$((_cd_fails + 1)) ;;
+      info) printf '           %s\n' "$_cdr_msg" ;;
+    esac
+  }
+
+  # 1. platform
+  if platform_supported "$_cd_os" "$_cd_arch"; then
+    _cd_report ok "platform $_cd_os-$_cd_arch is supported"
+  else
+    _cd_report fail "platform $_cd_os-$_cd_arch is not supported" "supported: $SUPPORTED_PLATFORMS"
+  fi
+
+  # 2. home layout
+  if [ -d "$POORIA_HOME" ]; then
+    _cd_report ok "POORIA_HOME exists ($POORIA_HOME)"
+  else
+    _cd_report fail "POORIA_HOME missing ($POORIA_HOME)" "run: pooriaup install"
+  fi
+  for _cd_d in bin versions staging cache; do
+    if [ -d "$POORIA_HOME/$_cd_d" ]; then
+      _cd_report ok "directory $_cd_d/ present"
+    else
+      if [ "$_cd_fix" -eq 1 ] && mkdir -p "$POORIA_HOME/$_cd_d" 2>/dev/null; then
+        _cd_report ok "directory $_cd_d/ recreated"
+      else
+        _cd_report fail "directory $_cd_d/ missing" "run: pooriaup doctor --fix"
+      fi
+    fi
+  done
+
+  # 3. stale lock / interrupted install recovery
+  if [ -d "$POORIA_HOME/lock" ]; then
+    _cd_pid=$(cat "$POORIA_HOME/lock/pid" 2>/dev/null || true)
+    if [ -n "$_cd_pid" ] && kill -0 "$_cd_pid" 2>/dev/null; then
+      _cd_report info "an operation is currently running (pid $_cd_pid)"
+    elif [ "$_cd_fix" -eq 1 ]; then
+      rm -rf "$POORIA_HOME/lock"
+      _cd_report ok "stale lock removed"
+    else
+      _cd_report warn "stale lock from an interrupted operation" "run: pooriaup doctor --fix"
+    fi
+  fi
+  _cd_left=$(find "$POORIA_HOME/staging" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ')
+  if [ "${_cd_left:-0}" -gt 0 ]; then
+    if [ "$_cd_fix" -eq 1 ]; then
+      staging_clean
+      _cd_report ok "cleared $_cd_left interrupted-install leftover(s)"
+    else
+      _cd_report warn "$_cd_left interrupted-install leftover(s) in staging/" "run: pooriaup doctor --fix"
+    fi
+  else
+    _cd_report ok "no interrupted installs pending"
+  fi
+
+  # 4. active version + binary
+  _cd_active=$(active_version)
+  if [ -z "$_cd_active" ]; then
+    _cd_report warn "no active version" "run: pooriaup install"
+  elif ! is_installed "$_cd_active"; then
+    _cd_report fail "active version '$_cd_active' is missing from versions/" "run: pooriaup install  (or: pooriaup use <other>)"
+  else
+    _cd_report ok "active version: $_cd_active"
+    if health_check_toolchain "$(version_dir "$_cd_active")" 2>/dev/null; then
+      _cd_report ok "'por version' runs"
+    else
+      _cd_report fail "'por version' does not run for $_cd_active" "reinstall: pooriaup install $_cd_active --reinstall"
+    fi
+  fi
+
+  # 5. shims
+  if [ -x "$POORIA_HOME/bin/por" ]; then
+    _cd_report ok "shim bin/por present"
+    [ "$_cd_fix" -eq 1 ] && write_shims
+  else
+    if [ "$_cd_fix" -eq 1 ]; then
+      write_shims
+      _cd_report ok "shims regenerated"
+    else
+      _cd_report fail "shim bin/por missing" "run: pooriaup doctor --fix"
+    fi
+  fi
+
+  # 6. PATH
+  if path_contains_home_bin; then
+    _cd_report ok "$POORIA_HOME/bin is on PATH"
+  else
+    if [ "$_cd_fix" -eq 1 ]; then
+      path_modify
+      _cd_report ok "PATH configured"
+    else
+      _cd_report warn "$POORIA_HOME/bin not on PATH in this shell" "run: pooriaup doctor --fix (then restart your shell)"
+    fi
+  fi
+
+  # 7. shell rc blocks
+  _cd_rc_ok=0
+  while IFS= read -r _cd_f; do
+    [ -f "$_cd_f" ] && grep -qF "$path_marker_begin" "$_cd_f" 2>/dev/null && _cd_rc_ok=1
+  done <<EOF
+$HOME/.profile
+$HOME/.bashrc
+$HOME/.zshrc
+EOF
+  if [ "$_cd_rc_ok" -eq 1 ]; then
+    _cd_report ok "shell startup PATH block present"
+  else
+    if [ "$_cd_fix" -eq 1 ]; then
+      path_modify
+      _cd_report ok "PATH block written"
+    else
+      _cd_report warn "no PATH block in shell startup files" "run: pooriaup doctor --fix"
+    fi
+  fi
+
+  # 8. tools
+  if have curl || have wget; then
+    _cd_report ok "downloader present ($(have curl && echo curl || echo wget))"
+  else
+    _cd_report fail "neither curl nor wget found" "install curl"
+  fi
+  if have sha256sum || have shasum || have openssl; then
+    _cd_report ok "SHA-256 tool present"
+  else
+    _cd_report fail "no SHA-256 tool (sha256sum/shasum/openssl)" "install coreutils/openssl"
+  fi
+  if have tar; then
+    _cd_report ok "tar present"
+  else
+    _cd_report fail "tar not found" "install tar"
+  fi
+  if have make && { have cc || have gcc || have clang; }; then
+    _cd_report info "C toolchain available (source builds possible)"
+  else
+    _cd_report info "no C toolchain (prebuilt releases will still work)"
+  fi
+
+  # 9. settings sanity
+  if [ -f "$(settings_file)" ]; then
+    if [ ! -s "$(settings_file)" ] || grep -qE '^[A-Za-z0-9_.-]+=' "$(settings_file)"; then
+      _cd_report ok "settings.conf readable"
+    else
+      if [ "$_cd_fix" -eq 1 ]; then
+        rm -f "$(settings_file)"
+        _cd_report ok "corrupt settings.conf removed"
+      else
+        _cd_report warn "settings.conf looks corrupt" "run: pooriaup doctor --fix"
+      fi
+    fi
+  else
+    _cd_report info "no settings.conf yet (defaults in use)"
+  fi
+
+  # 10. disk space (best effort)
+  if have df; then
+    _cd_avail=$(df -Pk "$POORIA_HOME" 2>/dev/null | awk 'NR==2 {print $4}' || echo "")
+    if [ -n "$_cd_avail" ] && [ "$_cd_avail" -lt 512000 ] 2>/dev/null; then
+      _cd_report warn "low disk space: $(( _cd_avail / 1024 )) MB free" "free up space before installing toolchains"
+    else
+      _cd_report ok "disk space OK"
+    fi
+  fi
+
+  # 11. pending components
+  _cd_pend=$(settings_get components.pending '')
+  [ -n "$_cd_pend" ] && _cd_report info "components pending publication: $_cd_pend"
+
+  printf '\n'
+  if [ "$_cd_fails" -gt 0 ]; then
+    printf '%d check(s) failed, %d warning(s).' "$_cd_fails" "$_cd_warns"
+    [ "$_cd_fix" -eq 0 ] && printf ' Run: pooriaup doctor --fix'
+    printf '\n'
+    return 1
+  fi
+  if [ "$_cd_warns" -gt 0 ]; then
+    printf 'All critical checks passed (%d warning(s)).' "$_cd_warns"
+    [ "$_cd_fix" -eq 0 ] && printf ' Run: pooriaup doctor --fix to clear them'
+    printf '\n'
+    return 0
+  fi
+  printf 'All checks passed.\n'
+  return 0
+}
+
+# ------------------------------------------------------------------ selftest
+cmd_selftest() {
+  _st_fails=0
+  _st_t() { # name expected actual
+    if [ "$2" = "$3" ]; then
+      printf '  ok    %s\n' "$1"
+    else
+      printf '  FAIL  %s (expected %s, got %s)\n' "$1" "$2" "$3"
+      _st_fails=$((_st_fails + 1))
+    fi
+  }
+  printf 'pooriaup %s selftest\n' "$POORIAUP_VERSION"
+  _st_t "semver order 1.2.3 > 1.2.2" yes "$(semver_gt 1.2.3 1.2.2 && echo yes || echo no)"
+  _st_t "semver order 1.10.0 > 1.9.9" yes "$(semver_gt 1.10.0 1.9.9 && echo yes || echo no)"
+  _st_t "prerelease < release" yes "$(semver_gt 1.0.0 1.0.0-rc.1 && echo yes || echo no)"
+  _st_t "rc.2 > rc.1" yes "$(semver_gt 1.0.0-rc.2 1.0.0-rc.1 && echo yes || echo no)"
+  _st_t "build metadata ignored" no "$(semver_gt 1.0.0+a 1.0.0+b && echo yes || echo no)"
+  _st_t "v-prefix parses" yes "$(is_semver v0.1.0 && echo yes || echo no)"
+  _st_t "normalize v0.1.0" 0.1.0 "$(normalize_version v0.1.0)"
+  _st_t "asset naming" pooria-0.1.0-linux-x86_64.tar.gz "$(asset_name_for 0.1.0 linux x86_64)"
+
+  # archive path validation
+  _st_tmp=$(mktemp -d "${TMPDIR:-/tmp}/pooriaup-selftest.XXXXXX") || exit 1
+  mkdir -p "$_st_tmp/d"
+  ( cd "$_st_tmp/d" && mkdir -p a && echo hi > a/f && tar -czf "$_st_tmp/good.tar.gz" a )
+  _st_top=$(archive_list_validated "$_st_tmp/good.tar.gz" 2>/dev/null) || _st_top=REJECTED
+  _st_t "safe archive accepted" a "$_st_top"
+
+  # unsafe archive: member with a ".." component (crafted with python3 so
+  # the test does not depend on GNU-tar-specific transforms)
+  if have python3; then
+    python3 - "$_st_tmp/bad.tar.gz" <<'PYEOF'
+import sys, tarfile, io
+with tarfile.open(sys.argv[1], "w:gz") as tf:
+    data = b"pwn\n"
+    ti = tarfile.TarInfo("../escape.txt")
+    ti.size = len(data)
+    tf.addfile(ti, io.BytesIO(data))
+PYEOF
+    _st_top=$(archive_list_validated "$_st_tmp/bad.tar.gz" 2>/dev/null) || _st_top=REJECTED
+    _st_t "traversal archive rejected" REJECTED "$_st_top"
+    # absolute-path member
+    python3 - "$_st_tmp/abs.tar.gz" <<'PYEOF'
+import sys, tarfile, io
+with tarfile.open(sys.argv[1], "w:gz") as tf:
+    data = b"pwn\n"
+    ti = tarfile.TarInfo("/etc/pwned")
+    ti.size = len(data)
+    tf.addfile(ti, io.BytesIO(data))
+PYEOF
+    _st_top=$(archive_list_validated "$_st_tmp/abs.tar.gz" 2>/dev/null) || _st_top=REJECTED
+    _st_t "absolute-path archive rejected" REJECTED "$_st_top"
+  else
+    printf '  skip  unsafe-archive tests (python3 not found)\n'
+  fi
+  rm -rf "$_st_tmp"
+
+  if [ "$_st_fails" -gt 0 ]; then
+    printf 'selftest: %d failure(s)\n' "$_st_fails"
+    return 1
+  fi
+  printf 'selftest: all checks passed\n'
+  return 0
+}
+
+# ---------------------------------------------------------------------- main
+main() {
+  [ $# -gt 0 ] || { usage; exit 2; }
+  _cmd=$1; shift
+  # global options (accepted after the command)
+  _opt_ch=""; _opt_ch_given=0; _opt_dist=""; _opt_offline=""
+  _opt_fs=0; _opt_nb=0; _opt_ref=""; _opt_re=0
+  _opt_mp=1; _opt_comps=""; _opt_force=0; _opt_purge=0
+  _opt_check=0; _opt_all=0; _opt_fix=0
+  _positional=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --channel)        _opt_ch=$2; _opt_ch_given=1; shift 2 ;;
+      --channel=*)      _opt_ch=${1#*=}; _opt_ch_given=1; shift ;;
+      --dist-base)      _opt_dist=$2; shift 2 ;;
+      --dist-base=*)    _opt_dist=${1#*=}; shift ;;
+      --offline)        _opt_offline=$2; shift 2 ;;
+      --offline=*)      _opt_offline=${1#*=}; shift ;;
+      --ref)            _opt_ref=$2; shift 2 ;;
+      --ref=*)          _opt_ref=${1#*=}; shift ;;
+      --components)     _opt_comps=$2; shift 2 ;;
+      --components=*)   _opt_comps=${1#*=}; shift ;;
+      --from-source)    _opt_fs=1; shift ;;
+      --no-build)       _opt_nb=1; shift ;;
+      --reinstall)      _opt_re=1; shift ;;
+      --no-modify-path) _opt_mp=0; shift ;;
+      --force)          _opt_force=1; shift ;;
+      --purge)          _opt_purge=1; shift ;;
+      --check)          _opt_check=1; shift ;;
+      --all)            _opt_all=1; shift ;;
+      --fix)            _opt_fix=1; shift ;;
+      -v|--verbose)     _VERBOSE=1; shift ;;
+      -q|--quiet)       _QUIET=1; shift ;;
+      -y|--yes)         shift ;;
+      -h|--help)        usage; exit 0 ;;
+      --version)        printf 'pooriaup %s\n' "$POORIAUP_VERSION"; exit 0 ;;
+      --*)              die_c 2 "unknown option: $1 (see: pooriaup help)" ;;
+      *)
+        if [ -n "$_positional" ]; then _positional="$_positional $1"
+        else _positional=$1; fi
+        shift ;;
+    esac
+  done
+
+  # apply global options
+  [ -n "$_opt_dist" ] && POORIA_DIST_BASE=$_opt_dist
+  [ -n "$_opt_offline" ] && POORIA_OFFLINE=$_opt_offline
+  [ "$_opt_fs" -eq 1 ] && POORIA_FROM_SOURCE=1
+  [ "$_opt_nb" -eq 1 ] && POORIA_NO_BUILD=1
+  if [ "$_opt_ch_given" -eq 0 ]; then
+    _opt_ch=$(settings_get channel stable)
+  fi
+
+  case "$_cmd" in
+    install)
+      _main_os=$(host_os); _main_arch=$(host_arch)
+      require_supported_platform "$_main_os" "$_main_arch"
+      _main_target=latest
+      [ -n "$_positional" ] && _main_target=$_positional
+      do_install "$_main_target" "$_opt_ch" "$_main_os" "$_main_arch" \
+                 "$_opt_fs" "$_opt_ref" "$_opt_re" "$_opt_mp" "$_opt_comps"
+      ;;
+    update)
+      set --
+      [ -n "$_positional" ] && set -- "$_positional"
+      [ "$_opt_check" -eq 1 ] && set -- "$@" --check
+      [ "$_opt_ch_given" -eq 1 ] && set -- "$@" --channel "$_opt_ch"
+      [ -n "$_opt_comps" ] && set -- "$@" --components "$_opt_comps"
+      cmd_update "$@"
+      ;;
+    list|ls)  cmd_list ;;
+    use)
+      [ -n "$_positional" ] || die_c 2 "usage: pooriaup use <version>"
+      # shellcheck disable=SC2086
+      cmd_use $_positional
+      ;;
+    rollback) cmd_rollback ;;
+    uninstall)
+      set --
+      [ -n "$_positional" ] && set -- "$_positional"
+      [ "$_opt_all" -eq 1 ] && set -- "$@" --all
+      [ "$_opt_purge" -eq 1 ] && set -- "$@" --purge
+      [ "$_opt_force" -eq 1 ] && set -- "$@" --force
+      cmd_uninstall "$@"
+      ;;
+    doctor)
+      set --
+      [ "$_opt_fix" -eq 1 ] && set -- --fix
+      [ -n "$_positional" ] && set -- "$@" $_positional
+      cmd_doctor "$@"
+      ;;
+    # shellcheck disable=SC2086
+    component) cmd_component $_positional ;;
+    selftest) cmd_selftest ;;
+    version)  printf 'pooriaup %s\n' "$POORIAUP_VERSION" ;;
+    help)     usage ;;
+    *)        err "unknown command: $_cmd"; usage >&2; exit 2 ;;
+  esac
+}
+
+main "$@"

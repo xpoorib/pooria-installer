@@ -1,0 +1,157 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # POSIX suite: bash -n syntax, unit/security/recovery/installer tests,
+  # and (opt-in by env) the network suite against the live GitHub API.
+  # ---------------------------------------------------------------------------
+  test-linux:
+    name: linux (${{ matrix.runner }}) · sh test suite
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Syntax check (POSIX sh)
+        run: |
+          fail=0
+          for f in pooriaup install.sh dist/*.sh tests/*.sh; do
+            if ! out=$(sh -n "$f" 2>&1); then
+              printf '%s\n' "$out"
+              echo "::error::sh -n $f failed: $(printf '%s' "$out" | tr '\n' ' ')"
+              fail=1
+            fi
+          done
+          [ "$fail" -eq 0 ] && echo 'syntax ok'
+          exit "$fail"
+
+      - name: Offline test suite
+        run: |
+          set +e
+          out=$(sh tests/run.sh 2>&1); rc=$?
+          printf '%s\n' "$out"
+          if [ "$rc" -ne 0 ]; then
+            fails=$(printf '%s\n' "$out" | grep -E 'FAIL|error|Error|missing|FAILED|expected' | head -40 | tr '\n' '|')
+            echo "::error::offline suite failed rc=$rc :: $fails"
+          fi
+          exit "$rc"
+
+      - name: Network test suite (live GitHub API + source build)
+        env:
+          POORIA_TEST_NETWORK: '1'
+        run: |
+          set +e
+          out=$(sh tests/run.sh 2>&1); rc=$?
+          printf '%s\n' "$out"
+          if [ "$rc" -ne 0 ]; then
+            fails=$(printf '%s\n' "$out" | grep -E 'FAIL|error|Error|missing|FAILED|expected' | head -40 | tr '\n' '|')
+            echo "::error::network suite failed rc=$rc :: $fails"
+          fi
+          exit "$rc"
+
+  # ---------------------------------------------------------------------------
+  # Windows: the same suite executed under Windows PowerShell 5.1 (the
+  # supported floor) and PowerShell 7 (pwsh) — install, upgrade, rollback,
+  # uninstall, security refusals, PATH handling.
+  # ---------------------------------------------------------------------------
+  test-windows:
+    name: windows · powershell 5.1 + 7
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Windows suite under Windows PowerShell 5.1
+        shell: powershell
+        env:
+          SUITE_SHELL: powershell.exe
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $log = Join-Path $env:RUNNER_TEMP 'suite-51.log'
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\windows\run-tests.ps1 2>&1 |
+            Out-File -FilePath $log -Encoding utf8
+          $rc = $LASTEXITCODE
+          Get-Content $log | Write-Host
+          if ($rc -ne 0) {
+            $fails = ((Get-Content $log) -join ' | ')
+            if ($fails.Length -gt 3000) { $fails = $fails.Substring($fails.Length - 3000) }
+            Write-Host "::error::windows (5.1) suite failed rc=$rc :: $fails"
+          }
+          exit $rc
+
+      - name: Windows suite under PowerShell 7
+        shell: pwsh
+        if: always()
+        env:
+          POORIA_TEST_PSHELL: pwsh.exe
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $log = Join-Path $env:RUNNER_TEMP 'suite-7.log'
+          & pwsh.exe -NoProfile -File .\tests\windows\run-tests.ps1 2>&1 |
+            Out-File -FilePath $log -Encoding utf8
+          $rc = $LASTEXITCODE
+          Get-Content $log | Write-Host
+          if ($rc -ne 0) {
+            $fails = ((Get-Content $log) -join ' | ')
+            if ($fails.Length -gt 3000) { $fails = $fails.Substring($fails.Length - 3000) }
+            Write-Host "::error::windows (pwsh 7) suite failed rc=$rc :: $fails"
+          }
+          exit $rc
+
+  # ---------------------------------------------------------------------------
+  # macOS (arm64): POSIX suite on the other supported toolchain host.
+  # ---------------------------------------------------------------------------
+  test-macos:
+    name: macos (intel) · sh test suite
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Syntax check (POSIX sh)
+        run: |
+          fail=0
+          for f in pooriaup install.sh dist/*.sh tests/*.sh; do
+            if ! out=$(sh -n "$f" 2>&1); then
+              printf '%s\n' "$out"
+              echo "::error::sh -n $f failed: $(printf '%s' "$out" | tr '\n' ' ')"
+              fail=1
+            fi
+          done
+          [ "$fail" -eq 0 ] && echo 'syntax ok'
+          exit "$fail"
+
+      - name: Offline test suite
+        run: |
+          set +e
+          out=$(sh tests/run.sh 2>&1); rc=$?
+          printf '%s\n' "$out"
+          if [ "$rc" -ne 0 ]; then
+            fails=$(printf '%s\n' "$out" | grep -E 'FAIL|error|Error|missing|FAILED|expected' | head -40 | tr '\n' '|')
+            echo "::error::macos offline suite failed rc=$rc :: $fails"
+          fi
+          exit "$rc"
+
+  # ---------------------------------------------------------------------------
+  # Shell script style gate (advisory): shellcheck runs when available.
+  # ---------------------------------------------------------------------------
+  shellcheck:
+    name: shellcheck (advisory)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+      - name: Run shellcheck
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+          shellcheck -S warning pooriaup install.sh dist/*.sh || true

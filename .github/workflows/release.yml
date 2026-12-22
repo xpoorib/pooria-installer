@@ -1,0 +1,503 @@
+# Release — builds every supported platform's POORIA toolchain, assembles
+# offline bundles + the Windows graphical installer, and publishes a GitHub
+# Release. Runs entirely on GitHub-hosted runners; no paid infrastructure.
+#
+# Trigger:
+#   git tag v0.1.0 && git push origin v0.1.0     (normal release)
+#   workflow_dispatch (version + source_ref)     (manual rebuild)
+#
+# Artifacts published per release:
+#   pooria-<v>-<os>-<arch>.tar.gz(.sha256|.manifest)   toolchain archives
+#   pooria-<v>-offline-<os>-<arch>.tar.gz(.sha256)     offline bundles
+#   POORIA-Setup-<v>-windows-x64.exe                   graphical installer
+#   pooriaup, install.sh, pooriaup.ps1, install.ps1     bootstrap scripts
+#   channel-stable.txt, channel-prerelease.txt, versions.txt
+#
+# The toolchain is always built from xpoorib/pooria-language at the ref in
+# `source_ref` (default: main), pinned to its commit SHA in the manifest.
+
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (no v prefix), e.g. 0.1.0'
+        required: true
+        default: '0.1.0'
+      source_ref:
+        description: 'pooria-language git ref to build from'
+        required: false
+        default: 'main'
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Resolve version + source ref once for every downstream job.
+  # ---------------------------------------------------------------------------
+  meta:
+    name: resolve release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      source_ref: ${{ steps.meta.outputs.source_ref }}
+    steps:
+      - id: meta
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          IN_VERSION: ${{ inputs.version }}
+          IN_SOURCE_REF: ${{ inputs.source_ref }}
+        run: |
+          if [ "$EVENT" = "push" ]; then
+            V="${REF_NAME#v}"
+          else
+            V="${IN_VERSION}"
+          fi
+          SRC="${IN_SOURCE_REF:-main}"
+          [ -n "$SRC" ] || SRC=main
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "source_ref=$SRC" >> "$GITHUB_OUTPUT"
+          echo "releasing version=$V source_ref=$SRC"
+
+  # ---------------------------------------------------------------------------
+  # POSIX toolchain builds (linux x64/arm64, macOS arm64/intel).
+  # ---------------------------------------------------------------------------
+  build:
+    name: toolchain · ${{ matrix.pkg_os }}-${{ matrix.arch }}
+    needs: meta
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            pkg_os: linux
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            pkg_os: linux
+            arch: aarch64
+          - runner: macos-15
+            pkg_os: macos
+            arch: aarch64
+          - runner: macos-15-intel
+            pkg_os: macos
+            arch: x86_64
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build + package toolchain
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+          SRC_REF: ${{ needs.meta.outputs.source_ref }}
+        run: |
+          set -e
+          sh dist/build-toolchain.sh \
+            --ref "$SRC_REF" --version "$VER" --os "${{ matrix.pkg_os }}" \
+            --out dist
+
+      - name: Add bootstrap scripts
+        run: |
+          set -e
+          hash256() {
+            if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"
+            else shasum -a 256 "$1"; fi
+          }
+          cp pooriaup install.sh pooriaup.ps1 install.ps1 dist/
+          hash256 pooriaup   > dist/pooriaup.sha256
+          hash256 install.sh > dist/install.sh.sha256
+          hash256 pooriaup.ps1 > dist/pooriaup.ps1.sha256
+          hash256 install.ps1 > dist/install.ps1.sha256
+
+      - name: Build offline bundle
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+        run: |
+          set -e
+          sh dist/make-offline-bundle.sh \
+            --dist dist --version "$VER" \
+            --os "${{ matrix.pkg_os }}" --arch "${{ matrix.arch }}" \
+            --out "dist/pooria-$VER-offline-${{ matrix.pkg_os }}-${{ matrix.arch }}.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.pkg_os }}-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Windows x64 toolchain: built with MSYS2 UCRT64 (the environment the
+  # upstream project itself supports), packaged with the same scripts.
+  # ---------------------------------------------------------------------------
+  build-windows:
+    name: toolchain · windows-x86_64
+    needs: meta
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-make
+            mingw-w64-ucrt-x86_64-python
+            tar
+            curl
+            python
+
+      - name: Build + package toolchain (MSYS2)
+        shell: msys2 {0}
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+          SRC_REF: ${{ needs.meta.outputs.source_ref }}
+        run: |
+          set -e
+          export PATH="/ucrt64/bin:$PATH"
+          echo "::notice::win-toolchain tools: make=$(command -v make || echo MISSING) gcc=$(command -v gcc || echo MISSING) python3=$(command -v python3 || echo MISSING) python=$(command -v python || echo MISSING)"
+          if ! out=$(sh dist/build-toolchain.sh \
+              --ref "$SRC_REF" --version "$VER" --os windows --out dist 2>&1); then
+            printf '%s\n' "$out"
+            echo "::error::windows toolchain build failed: $(printf '%s' "$out" | tail -25 | tr '\n' '|')"
+            exit 1
+          fi
+          printf '%s\n' "$out"
+
+      - name: Add bootstrap scripts + offline bundle
+        shell: msys2 {0}
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+        run: |
+          set -e
+          export PATH="/ucrt64/bin:$PATH"
+          cp pooriaup install.sh pooriaup.ps1 install.ps1 dist/
+          sha256sum pooriaup  > dist/pooriaup.sha256
+          sha256sum install.sh > dist/install.sh.sha256
+          sha256sum pooriaup.ps1 > dist/pooriaup.ps1.sha256
+          sha256sum install.ps1 > dist/install.ps1.sha256
+          sh dist/make-offline-bundle.sh \
+            --dist dist --version "$VER" \
+            --os windows --arch x86_64 \
+            --out "dist/pooria-$VER-offline-windows-x86_64.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows-x86_64
+          path: dist/
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Windows graphical installer: Inno Setup compiles the offline bundle into
+  # a per-user POORIA-Setup.exe (no admin rights at install time).
+  # ---------------------------------------------------------------------------
+  build-gui:
+    name: gui · windows-x64 setup
+    needs: [meta, build-windows]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-windows-x86_64
+          path: dist
+
+      - name: Unpack offline bundle as GUI payload
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+        shell: pwsh
+        run: |
+          $tar = "dist\pooria-$env:VER-offline-windows-x86_64.tar.gz"
+          if (-not (Test-Path $tar)) { throw "missing $tar" }
+          New-Item -ItemType Directory -Path dist\payload -Force | Out-Null
+          tar -xzf $tar -C dist\payload --strip-components=1
+
+      - name: Compile Inno Setup script
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $log = Join-Path $env:RUNNER_TEMP 'iscc.log'
+          & choco install innosetup -y --no-progress 2>&1 | Out-File -FilePath $log -Encoding utf8
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0) {
+            Get-Content $log | Write-Host
+            Write-Host "::error::choco install innosetup failed rc=$rc"
+            exit $rc
+          }
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { $iscc = "$env:ProgramFiles\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) {
+            Write-Host "::error::ISCC.exe not found at $iscc"
+            exit 1
+          }
+          & $iscc "/DAppVersion=$env:VER" "/DPayloadDir=$PWD\dist\payload" "windows\gui\POORIA-Setup.iss" 2>&1 |
+            Out-File -FilePath $log -Encoding utf8 -Append
+          $rc = $LASTEXITCODE
+          Get-Content $log | Write-Host
+          if ($rc -ne 0) {
+            $tail = ((Get-Content $log) | Select-Object -Last 25) -join ' | '
+            Write-Host "::error::ISCC failed rc=$rc :: $tail"
+          }
+          exit $rc
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gui-setup
+          path: windows/gui/Output/POORIA-Setup-*.exe
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Assemble everything and publish the GitHub Release.
+  # ---------------------------------------------------------------------------
+  publish:
+    name: publish release
+    needs: [meta, build, build-windows, build-gui]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: assets
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: gui-setup
+          path: assets
+
+      - name: Normalize text assets (Windows artifacts may carry CRLF)
+        run: |
+          set -e
+          # dash/bash reject `set -eu\r`, so every POSIX-facing script in the
+          # release must be LF regardless of which build job's artifact won
+          # the merge. PowerShell files are normalized too, for determinism.
+          for f in assets/*.sh assets/pooriaup assets/*.ps1; do
+            [ -f "$f" ] || continue
+            sed -i 's/\r$//' "$f"
+          done
+          # sidecars must match the final bytes that are actually uploaded
+          ( cd assets && \
+              sha256sum pooriaup     > pooriaup.sha256 && \
+              sha256sum install.sh   > install.sh.sha256 && \
+              sha256sum pooriaup.ps1 > pooriaup.ps1.sha256 && \
+              sha256sum install.ps1  > install.ps1.sha256 )
+          if grep -q $'\r' assets/pooriaup assets/install.sh; then
+            echo "::error::CR still present in POSIX bootstrap scripts after normalization"
+            exit 1
+          fi
+          echo "normalized: $(sha256sum assets/pooriaup assets/install.sh | tr '\n' ' ')"
+
+      - name: Assemble channel files
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+        run: |
+          set -e
+          python3 - <<'PYEOF'
+          import glob, os
+
+          def vkey(v: str):
+              core = v.split('-')[0].split('+')[0]
+              return tuple(int(x) if x.isdigit() else 0 for x in core.split('.'))
+
+          entries = []
+          for m in sorted(glob.glob('assets/*.manifest')):
+              kv = {}
+              for line in open(m, encoding='utf-8'):
+                  line = line.strip()
+                  if line and not line.startswith('#') and '=' in line:
+                      k, v = line.split('=', 1)
+                      kv[k] = v
+              if 'version' in kv:
+                  entries.append((kv['version'], kv.get('channel', 'stable')))
+
+          if not entries:
+              raise SystemExit('no manifests found to build channel files')
+
+          versions   = [v for v, _ in entries]
+          stables    = [v for v, c in entries if c == 'stable']
+          overall    = max(versions, key=vkey)
+          stable     = max(stables, key=vkey) if stables else overall
+
+          open('assets/versions.txt', 'w').write(overall + '\n')
+          open('assets/channel-stable.txt', 'w').write(stable + '\n')
+          open('assets/channel-prerelease.txt', 'w').write(overall + '\n')
+          print('channel files:', 'stable=' + stable, 'latest=' + overall)
+          PYEOF
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ needs.meta.outputs.version }}
+        run: |
+          set -e
+          TAG="v$VER"
+          # release notes: plain text, lists the platform matrix + integrity story
+          NOTES="$(cat <<EOF
+          POORIA $VER — installer + version manager release.
+
+          ## Contents
+          * Toolchain archives: pooria-$VER-<os>-<arch>.tar.gz (+ .sha256, .manifest)
+            for linux-x86_64, linux-aarch64, macos-x86_64, macos-aarch64, windows-x86_64
+          * Offline bundles: pooria-$VER-offline-<os>-<arch>.tar.gz (install with no network)
+          * Windows graphical installer: POORIA-Setup-$VER-windows-x64.exe (per-user, no admin)
+          * Bootstrap scripts: pooriaup / install.sh (Linux, macOS), pooriaup.ps1 / install.ps1 (Windows)
+          * Channel pointers: versions.txt, channel-stable.txt, channel-prerelease.txt
+
+          ## Integrity
+          Every archive ships a SHA-256 sidecar and a signed-off manifest;
+          installers verify checksums before extraction and refuse unsafe
+          archive paths.
+
+          ## Source
+          Toolchain built from xpoorib/pooria-language at the ref recorded in
+          each manifest (\`source-ref\`), pinned by commit SHA.
+
+          ## Install
+          curl -fsSL https://github.com/xpoorib/pooria-installer/releases/latest/download/install.sh | sh
+          # Windows:
+          #   powershell -ExecutionPolicy Bypass -File install.ps1
+          #   ...or run POORIA-Setup-$VER-windows-x64.exe
+          EOF
+          )"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" assets/* --clobber
+          else
+            TARGET_ARGS=""
+            git rev-parse -q --verify "refs/tags/$TAG" >/dev/null 2>&1 || \
+              TARGET_ARGS="--target $GITHUB_SHA"
+            gh release create "$TAG" \
+              --title "POORIA $VER" \
+              --notes "$NOTES" \
+              $TARGET_ARGS \
+              assets/*
+          fi
+          echo "published $TAG"
+
+  # ---------------------------------------------------------------------------
+  # Post-release smoke tests: install from the PUBLISHED release exactly the
+  # way a user would (bootstrap one-liner / install.ps1), then exercise the
+  # lifecycle. These prove the release is actually consumable.
+  # ---------------------------------------------------------------------------
+  verify-posix:
+    name: verify · linux install from release
+    needs: [meta, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Bootstrap one-liner (releases/latest/download/install.sh)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e -o pipefail
+          # sanity: served bootstrap scripts must equal the repo source bytes
+          # (catches EOL corruption and stale CDN entries before installing)
+          B="$RUNNER_TEMP/bootstrap.sh"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$B" \
+            "https://github.com/${{ github.repository }}/releases/latest/download/install.sh"
+          A="$RUNNER_TEMP/asset.pooriaup"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$A" \
+            "https://github.com/${{ github.repository }}/releases/download/v${{ needs.meta.outputs.version }}/pooriaup"
+          echo "::notice::install.sh served=$(sha256sum "$B" | cut -d' ' -f1) repo=$(sha256sum install.sh | cut -d' ' -f1)"
+          echo "::notice::pooriaup served=$(sha256sum "$A" | cut -d' ' -f1) repo=$(sha256sum pooriaup | cut -d' ' -f1)"
+          if [ "$(sha256sum "$B" | cut -d' ' -f1)" != "$(sha256sum install.sh | cut -d' ' -f1)" ]; then
+            echo "::error::served install.sh differs from repo source (EOL corruption or staleness)"
+            exit 1
+          fi
+          if [ "$(sha256sum "$A" | cut -d' ' -f1)" != "$(sha256sum pooriaup | cut -d' ' -f1)" ]; then
+            echo "::error::served pooriaup differs from repo source (EOL corruption or staleness)"
+            exit 1
+          fi
+          HA="$RUNNER_TEMP/v-home"; rm -rf "$HA"; mkdir -p "$HA"
+          if ! out=$(HOME="$HA" POORIA_HOME="$HA/.pooria" GITHUB_TOKEN="$GH_TOKEN" sh "$B" 2>&1); then
+            printf '%s\n' "$out"
+            echo "::error::bootstrap failed :: $(printf '%s' "$out" | tail -30 | tr '\n' '|')"
+            exit 1
+          fi
+          printf '%s\n' "$out"
+          echo "::notice::bootstrap tail :: $(printf '%s' "$out" | tail -12 | tr '\n' '|')"
+          if [ ! -f "$HA/.pooria/bin/por" ]; then
+            echo "::error::bootstrap exited 0 but bin/por is missing; tree:"
+            find "$HA" -maxdepth 4 2>/dev/null | sed 's/^/::error::   /' | head -50
+            exit 1
+          fi
+          # the shim resolves POORIA_HOME from $HOME — export the test home
+          # for every subsequent command, not just the bootstrap itself
+          export HOME="$HA" POORIA_HOME="$HA/.pooria"
+          if ! "$POORIA_HOME/bin/por" version; then
+            echo "::error::por version via shim failed (active=$(cat "$POORIA_HOME/active" 2>/dev/null || echo none))"
+            exit 1
+          fi
+          HOME="$HA" POORIA_HOME="$HA/.pooria" GITHUB_TOKEN="$GH_TOKEN" sh pooriaup doctor
+          HOME="$HA" POORIA_HOME="$HA/.pooria" GITHUB_TOKEN="$GH_TOKEN" sh pooriaup list
+          HOME="$HA" POORIA_HOME="$HA/.pooria" GITHUB_TOKEN="$GH_TOKEN" sh pooriaup rollback || true
+
+      - name: Offline bundle install (no network path)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          HB="$RUNNER_TEMP/v-offline"; rm -rf "$HB"; mkdir -p "$HB"
+          # shim + manager resolve POORIA_HOME from $HOME — pin both for the
+          # whole step so post-install checks look at the right home
+          export HOME="$HB" POORIA_HOME="$HB/.pooria"
+          TAG="v${{ needs.meta.outputs.version }}"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$HB/bundle.tar.gz" \
+            "https://github.com/${{ github.repository }}/releases/download/$TAG/pooria-${{ needs.meta.outputs.version }}-offline-linux-x86_64.tar.gz"
+          tar -xzf "$HB/bundle.tar.gz" -C "$HB"
+          if ! out=$(sh "$HB/pooria-${{ needs.meta.outputs.version }}-offline-linux-x86_64/install.sh" --offline "$HB/pooria-${{ needs.meta.outputs.version }}-offline-linux-x86_64" 2>&1); then
+            printf '%s\n' "$out"
+            echo "::error::offline install failed :: $(printf '%s' "$out" | tail -30 | tr '\n' '|')"
+            exit 1
+          fi
+          printf '%s\n' "$out"
+          if ! "$POORIA_HOME/bin/por" version; then
+            echo "::error::offline install: por version via shim failed (active=$(cat "$POORIA_HOME/active" 2>/dev/null || echo none))"
+            exit 1
+          fi
+
+  verify-windows:
+    name: verify · windows install.ps1 from release
+    needs: [meta, publish]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: install.ps1 from releases/latest/download
+        shell: powershell
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $tag = "v${{ needs.meta.outputs.version }}"
+          $base = "https://github.com/${{ github.repository }}/releases/latest/download"
+          $wd = Join-Path $env:RUNNER_TEMP 'v-win'
+          Remove-Item -Recurse -Force $wd -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $wd -Force | Out-Null
+          Invoke-WebRequest -Uri "$base/install.ps1" -OutFile (Join-Path $wd 'install.ps1') -UseBasicParsing
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $wd 'install.ps1') 2>&1 |
+            Out-File -FilePath (Join-Path $wd 'install.log') -Encoding utf8
+          $rc = $LASTEXITCODE
+          Get-Content (Join-Path $wd 'install.log') | Write-Host
+          if ($rc -ne 0) {
+            $fails = ((Get-Content (Join-Path $wd 'install.log')) -join ' | ')
+            Write-Host "::error::release install.ps1 failed rc=$rc :: $fails"
+            exit $rc
+          }
+          $por = Join-Path $env:USERPROFILE '.pooria\bin\por.cmd'
+          & cmd.exe /c "`"$por`" version" 2>&1 | Write-Host
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $env:USERPROFILE '.pooria\bin\pooriaup.ps1') doctor 2>&1 | Write-Host
+          # clean up the runner machine
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $wd 'install.ps1') -Uninstall 2>&1 | Write-Host
