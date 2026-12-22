@@ -450,13 +450,23 @@ jobs:
         run: |
           set -e
           HB="$RUNNER_TEMP/v-offline"; rm -rf "$HB"; mkdir -p "$HB"
+          # shim + manager resolve POORIA_HOME from $HOME — pin both for the
+          # whole step so post-install checks look at the right home
+          export HOME="$HB" POORIA_HOME="$HB/.pooria"
           TAG="v${{ needs.meta.outputs.version }}"
-          curl -fsSL -o "$HB/bundle.tar.gz" \
+          curl -fsSL --retry 3 --retry-delay 2 -o "$HB/bundle.tar.gz" \
             "https://github.com/${{ github.repository }}/releases/download/$TAG/pooria-${{ needs.meta.outputs.version }}-offline-linux-x86_64.tar.gz"
           tar -xzf "$HB/bundle.tar.gz" -C "$HB"
-          HOME="$HB" POORIA_HOME="$HB/.pooria" \
-            sh "$HB/pooria-${{ needs.meta.outputs.version }}-offline-linux-x86_64/install.sh" --offline "$HB/pooria-${{ needs.meta.outputs.version }}-offline-linux-x86_64"
-          "$HB/.pooria/bin/por" version
+          if ! out=$(sh "$HB/pooria-${{ needs.meta.outputs.version }}-offline-linux-x86_64/install.sh" --offline "$HB/pooria-${{ needs.meta.outputs.version }}-offline-linux-x86_64" 2>&1); then
+            printf '%s\n' "$out"
+            echo "::error::offline install failed :: $(printf '%s' "$out" | tail -30 | tr '\n' '|')"
+            exit 1
+          fi
+          printf '%s\n' "$out"
+          if ! "$POORIA_HOME/bin/por" version; then
+            echo "::error::offline install: por version via shim failed (active=$(cat "$POORIA_HOME/active" 2>/dev/null || echo none))"
+            exit 1
+          fi
 
   verify-windows:
     name: verify · windows install.ps1 from release
