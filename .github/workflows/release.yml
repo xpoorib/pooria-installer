@@ -401,24 +401,38 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -e
-          # sanity: the served pooriaup asset must match the repo source
+          set -e -o pipefail
+          # sanity: served bootstrap scripts must equal the repo source bytes
+          # (catches EOL corruption and stale CDN entries before installing)
+          B="$RUNNER_TEMP/bootstrap.sh"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$B" \
+            "https://github.com/${{ github.repository }}/releases/latest/download/install.sh"
           A="$RUNNER_TEMP/asset.pooriaup"
-          curl -fsSL -o "$A" "https://github.com/${{ github.repository }}/releases/download/v${{ needs.meta.outputs.version }}/pooriaup"
-          echo "::notice::asset sha=$(sha256sum "$A" | cut -d' ' -f1) repo sha=$(sha256sum pooriaup | cut -d' ' -f1)"
-          echo "::notice::asset l21=[$(awk 'NR==21' "$A")] repo l21=[$(awk 'NR==21' pooriaup)]"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$A" \
+            "https://github.com/${{ github.repository }}/releases/download/v${{ needs.meta.outputs.version }}/pooriaup"
+          echo "::notice::install.sh served=$(sha256sum "$B" | cut -d' ' -f1) repo=$(sha256sum install.sh | cut -d' ' -f1)"
+          echo "::notice::pooriaup served=$(sha256sum "$A" | cut -d' ' -f1) repo=$(sha256sum pooriaup | cut -d' ' -f1)"
+          if [ "$(sha256sum "$B" | cut -d' ' -f1)" != "$(sha256sum install.sh | cut -d' ' -f1)" ]; then
+            echo "::error::served install.sh differs from repo source (EOL corruption or staleness)"
+            exit 1
+          fi
           if [ "$(sha256sum "$A" | cut -d' ' -f1)" != "$(sha256sum pooriaup | cut -d' ' -f1)" ]; then
-            echo "::error::served pooriaup asset differs from repo source (EOL corruption or staleness)"
+            echo "::error::served pooriaup differs from repo source (EOL corruption or staleness)"
             exit 1
           fi
           HA="$RUNNER_TEMP/v-home"; rm -rf "$HA"; mkdir -p "$HA"
-          if ! out=$(curl -fsSL "https://github.com/${{ github.repository }}/releases/latest/download/install.sh" \
-              | HOME="$HA" POORIA_HOME="$HA/.pooria" GITHUB_TOKEN="$GH_TOKEN" sh 2>&1); then
+          if ! out=$(HOME="$HA" POORIA_HOME="$HA/.pooria" GITHUB_TOKEN="$GH_TOKEN" sh "$B" 2>&1); then
             printf '%s\n' "$out"
-            echo "::error::bootstrap install failed :: $(printf '%s' "$out" | tail -30 | tr '\n' '|')"
+            echo "::error::bootstrap failed :: $(printf '%s' "$out" | tail -30 | tr '\n' '|')"
             exit 1
           fi
           printf '%s\n' "$out"
+          echo "::notice::bootstrap tail :: $(printf '%s' "$out" | tail -12 | tr '\n' '|')"
+          if [ ! -f "$HA/.pooria/bin/por" ]; then
+            echo "::error::bootstrap exited 0 but bin/por is missing; tree:"
+            find "$HA" -maxdepth 4 2>/dev/null | sed 's/^/::error::   /' | head -50
+            exit 1
+          fi
           "$HA/.pooria/bin/por" version
           HOME="$HA" POORIA_HOME="$HA/.pooria" GITHUB_TOKEN="$GH_TOKEN" sh pooriaup doctor
           HOME="$HA" POORIA_HOME="$HA/.pooria" GITHUB_TOKEN="$GH_TOKEN" sh pooriaup list
