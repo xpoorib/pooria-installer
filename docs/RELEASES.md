@@ -71,7 +71,8 @@ host and against the `.sha256` sidecar. Any disagreement is fatal
 
 1. **Never install an unverified artifact** — no `.sha256` and no manifest
    `sha256` ⇒ refuse (exit 4).
-2. Sidecar and manifest hashes must agree.
+2. At least one checksum source is required; when both sidecar and manifest
+   hashes are present, they must agree.
 3. `POORIA_MANIFEST_SHA256=<hex>` pins the manifest itself (audit mode).
 4. Archive path validation *before* extraction: absolute paths, `..`,
    empty/root members, symlinks and multiple top-level directories are

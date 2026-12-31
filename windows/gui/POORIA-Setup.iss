@@ -1,4 +1,4 @@
-﻿; POORIA-Setup.iss — official graphical installer for Windows (x64).
+; POORIA-Setup.iss — official graphical installer for Windows (x64).
 ;
 ; Built by GitHub Actions with Inno Setup 6 (see .github/workflows/release.yml):
 ;   iscc /DAppVersion=<ver> /DPayloadDir=<dir> windows\gui\POORIA-Setup.iss
@@ -96,6 +96,8 @@ var
   Parts: TStringList;
   I: Integer;
   NewPath: String;
+  Removed: Boolean;
+  First: Boolean;
 begin
   if not RegQueryStringValue(HKCU, 'Environment', 'Path', Path) then
     Exit;
@@ -105,13 +107,22 @@ begin
     Parts.StrictDelimiter := True;
     Parts.DelimitedText := Path;
     NewPath := '';
+    Removed := False;
+    First := True;
     for I := 0 to Parts.Count - 1 do
-      if (Parts[I] <> '') and not SameText(Parts[I], Dir) then begin
-        if NewPath <> '' then
+    begin
+      if SameText(Parts[I], Dir) then
+        Removed := True
+      else begin
+        if not First then
           NewPath := NewPath + ';';
         NewPath := NewPath + Parts[I];
+        First := False;
       end;
-    RegWriteExpandStringValue(HKCU, 'Environment', 'Path', NewPath);
+    end;
+    // Do not touch HKCU at all when this installer added no matching entry.
+    if Removed then
+      RegWriteExpandStringValue(HKCU, 'Environment', 'Path', NewPath);
   finally
     Parts.Free;
   end;
@@ -127,13 +138,13 @@ var
 begin
   Params := '-NoProfile -ExecutionPolicy Bypass -File "'
     + ExpandConstant('{app}\payload\install.ps1') + '" ' + Args;
-  Result := Exec('powershell.exe', Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Result := Exec('powershell.exe', Params, '', SW_SHOW, ewWaitUntilTerminated, ResultCode);
   if not Result then begin
     ErrText := 'Could not start PowerShell.';
     Exit;
   end;
   if ResultCode <> 0 then begin
-    ErrText := Format('install.ps1 exited with code %d. See the messages above for details.', [ResultCode]);
+    ErrText := Format('install.ps1 exited with code %d. See the PowerShell window for the verification or permission error. Re-run install.ps1 from the payload directory for recovery details.', [ResultCode]);
     Result := False;
   end;
 end;
@@ -148,14 +159,14 @@ var
 begin
   if CurStep = ssPostInstall then begin
     InstallOk := RunInstallScript(
-      '-Offline "' + ExpandConstant('{app}\payload') + '"', ErrText);
+      '-Offline "' + ExpandConstant('{app}\payload') + '" -Prefix "' + ExtractFileDir(BinDir()) + '"', ErrText);
     if InstallOk then begin
       AppendToUserPath(BinDir());
       if WizardIsTaskSelected('healthcheck') then
         Exec('powershell.exe',
           '-NoProfile -ExecutionPolicy Bypass -File "'
           + ExpandConstant('{app}\payload\pooriaup.ps1') + '" doctor',
-          '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+          '', SW_SHOW, ewWaitUntilTerminated, ResultCode);
     end else begin
       MsgBox('POORIA installation failed.' + #13#10 + #13#10 + ErrText
         + #13#10 + #13#10 + 'The setup will finish, but POORIA is not installed yet.'
@@ -191,7 +202,7 @@ begin
   Result := True;
   Payload := ExpandConstant('{app}\payload\install.ps1');
   if FileExists(Payload) then begin
-    if not RunInstallScript('-Uninstall', ErrText) then begin
+    if not RunInstallScript('-Uninstall -Purge -Prefix "' + ExtractFileDir(BinDir()) + '"', ErrText) then begin
       if MsgBox('The automatic uninstall reported a problem:'#13#10 + ErrText
         + #13#10 + #13#10 + 'Continue removing the installer files anyway?',
         mbError, MB_YESNO) = IDNO then

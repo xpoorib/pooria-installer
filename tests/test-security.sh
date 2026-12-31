@@ -125,4 +125,51 @@ run_pooriaup install --dist-base "$DIS"
 assert_rc "disagreeing checksums refused (exit 4)" 4 "$RC"
 assert_contains "disagreement message" "$OUT" "checksum sources disagree"
 
+# --- 7. a corrupt archive with a valid checksum must not be extracted ------
+CORRUPT="$T_TMP/corrupt"
+mkdir -p "$CORRUPT"
+printf 'this is not a tar archive\n' > "$CORRUPT/pooria-0.1.0-$OS-$ARCH.tar.gz"
+( cd "$CORRUPT" && sha256sum "pooria-0.1.0-$OS-$ARCH.tar.gz" > "pooria-0.1.0-$OS-$ARCH.tar.gz.sha256" )
+printf '0.1.0\n' > "$CORRUPT/channel-stable.txt"
+printf '0.1.0\n' > "$CORRUPT/versions.txt"
+fresh_test_home
+run_pooriaup install --dist-base "$CORRUPT"
+assert_rc "corrupt archive refused (exit 4)" 4 "$RC"
+assert_contains "corrupt archive diagnostic" "$OUT" "cannot read archive"
+assert_no_file "corrupt archive not installed" "$POORIA_HOME/versions/0.1.0"
+
+# --- 8. an interrupted/empty download leaves no partial artifact -----------
+EMPTY="$T_TMP/empty"
+mkdir -p "$EMPTY"
+: > "$EMPTY/pooria-0.1.0-$OS-$ARCH.tar.gz"
+( cd "$EMPTY" && sha256sum "pooria-0.1.0-$OS-$ARCH.tar.gz" > "pooria-0.1.0-$OS-$ARCH.tar.gz.sha256" )
+printf '0.1.0\n' > "$EMPTY/channel-stable.txt"
+printf '0.1.0\n' > "$EMPTY/versions.txt"
+fresh_test_home
+run_pooriaup install --dist-base "$EMPTY"
+assert_rc "empty download refused (exit 3)" 3 "$RC"
+assert_contains "empty download diagnostic" "$OUT" "download failed"
+_partials=$(find "$POORIA_HOME/staging" -type f -name '*.part.*' 2>/dev/null | wc -l | tr -d ' ')
+assert_eq "empty download leaves no partial files" "0" "$_partials"
+
+# --- 9. archive symlinks are rejected even with a valid checksum -----------
+LINK="$T_TMP/link"
+mkdir -p "$LINK"
+python3 - "$LINK/pooria-0.1.0-$OS-$ARCH.tar.gz" <<'PYEOF'
+import sys, tarfile
+with tarfile.open(sys.argv[1], "w:gz") as tf:
+    ti = tarfile.TarInfo("pooria-0.1.0/por")
+    ti.type = tarfile.SYMTYPE
+    ti.linkname = "/tmp/pooria-escape"
+    tf.addfile(ti)
+PYEOF
+( cd "$LINK" && sha256sum "pooria-0.1.0-$OS-$ARCH.tar.gz" > "pooria-0.1.0-$OS-$ARCH.tar.gz.sha256" )
+printf '0.1.0\n' > "$LINK/channel-stable.txt"
+printf '0.1.0\n' > "$LINK/versions.txt"
+fresh_test_home
+run_pooriaup install --dist-base "$LINK"
+assert_rc "symlink archive refused (exit 4)" 4 "$RC"
+assert_contains "symlink archive diagnostic" "$OUT" "unsafe archive"
+assert_no_file "symlink archive not installed" "$POORIA_HOME/versions/0.1.0"
+
 t_end
