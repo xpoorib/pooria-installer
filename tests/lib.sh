@@ -101,8 +101,16 @@ make_stub_toolchain() {
   cat > "$_mo_bindir/por" <<STUB
 #!/bin/sh
 # POORIA stub toolchain (test fixture)
+if [ -n "\${POORIA_TEST_POR_LOG:-}" ]; then
+  printf 'call\\n' >> "\$POORIA_TEST_POR_LOG"
+fi
 case "\${1:-version}" in
   version|--version) echo "pooria $_mo_ver" ;;
+  args)
+    shift
+    for _por_arg in "\$@"; do printf 'arg=%s\n' "\$_por_arg"; done
+    ;;
+  exit) exit "\${2:-0}" ;;
   *) echo "pooria $_mo_ver (stub)" ;;
 esac
 STUB

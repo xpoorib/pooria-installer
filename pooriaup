@@ -29,22 +29,32 @@ POORIAUP_VERSION="0.1.0"
 : "${POORIA_MIRROR_REPO:=xpoorib/pooria-installer}"  # prebuilt mirror (this project)
 : "${POORIA_GITHUB_API:=https://api.github.com}"
 : "${POORIA_GITHUB:=https://github.com}"
-: "${POORIA_Codeload:=https://codeload.github.com}"
+: "${POORIA_CODELOAD:=${POORIA_Codeload:-https://codeload.github.com}}"
+: "${POORIA_Codeload:=$POORIA_CODELOAD}"   # legacy spelling, kept compatible
 : "${POORIA_DIST_BASE:=}"        # static mirror: URL or local directory
 : "${POORIA_FROM_SOURCE:=}"      # 1 = always build from source
 : "${POORIA_NO_BUILD:=}"         # 1 = never build from source
 : "${POORIA_NO_AUTO_CHECK:=}"    # 1 = disable automatic update checks
 : "${POORIA_OFFLINE:=}"          # local dir/file: no network at all
 : "${POORIA_MANIFEST_SHA256:=}"  # pin the manifest checksum (supply-chain audit)
+: "${POORIA_SOURCE_SHA256:=}"    # required pin for remote codeload source archives
 : "${GITHUB_TOKEN:=}"            # optional, raises API rate limits
 
 POORIA_INDEX_TTL=300             # seconds to cache the GitHub release index
 POORIA_CHECK_INTERVAL=86400      # seconds between automatic update checks
+: "${POORIA_DOWNLOAD_TIMEOUT:=600}"  # hard ceiling for a single download (seconds)
 
-# Supported platform pairs. Anything else is refused with a clear message;
-# a pair listed here may still fall back to a source build when the
-# release has no prebuilt asset for it.
-SUPPORTED_PLATFORMS="linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64 windows-x86_64"
+# Supported platform pairs for PREBUILT toolchains. Source builds can still
+# run on other POSIX targets when --from-source is used explicitly.
+SUPPORTED_PLATFORMS="linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64"
+SOURCE_BUILD_PLATFORMS="linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64"
+
+# Source build toolchain floors (pooria-language/Makefile: -std=c11,
+# tools/embed.py generates src/stdlib_gen.c with Python 3).
+MIN_GCC_MAJOR=7
+MIN_CLANG_MAJOR=6
+MIN_APPLE_CLANG_MAJOR=10
+MIN_PYTHON_MAJOR=3
 
 # ------------------------------------------------------------------ messaging
 PROGRAM=pooriaup
@@ -74,6 +84,133 @@ step_next()   { STEP_N=$((STEP_N + 1)); step "[$STEP_N/$STEP_TOTAL] $*"; }
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# Environment flags are text too: 0/false/no/off must not enable a feature.
+env_true() {
+  case "$1" in
+    1|[tT][rR][uU][eE]|[yY][eE][sS]|[oO][nN]) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# ------------------------------------------------------------ input safety
+# A version string becomes a path component under versions/ and a filename
+# in release assets — it must never contain path separators or traversal.
+is_safe_version() {
+  case "$1" in
+    ''|[!A-Za-z0-9]*|*..*|*[!A-Za-z0-9._+-]*) return 1 ;;
+  esac
+  [ "${#1}" -le 128 ]
+}
+
+assert_safe_version() {
+  if ! is_safe_version "$1"; then
+    err "invalid version '$1' — expected a version like 0.1.0 or 0.2.0-rc.1 (no slashes or '..')"
+    return 2
+  fi
+}
+
+# POORIA_HOME is deleted on `uninstall --purge`, so validate it before any
+# operation. Reject relative paths, root, the user's own home, control
+# characters, and shared system directories.
+assert_safe_home() {
+  _ash_h=$POORIA_HOME
+  case "$_ash_h" in
+    ''|/*) : ;;
+    *) die_c 1 "POORIA_HOME must be an absolute path (got: '$_ash_h')" ;;
+  esac
+  case "$_ash_h" in
+    *"/../"*|*"/.."|*"/./"*|*"/.")
+      die_c 1 "POORIA_HOME must not contain '.' or '..' path segments: '$_ash_h'" ;;
+  esac
+  case "$_ash_h" in
+    *[![:print:]]*) die_c 1 "POORIA_HOME contains unsupported characters (newlines or non-printable bytes): '$_ash_h'" ;;
+  esac
+  case "$_ash_h" in
+    *"'"*|*'"'*|*'$'*|*'`'*|*'\\'*|*'*'*|*'?'*|*'['*|*']'*)
+      die_c 1 "POORIA_HOME contains shell metacharacters (quote, dollar, backslash, glob or backtick) — choose a plain absolute path" ;;
+  esac
+  # collapse trailing slashes for comparison
+  while [ "$_ash_h" != "/" ] && [ "${_ash_h%/}" != "$_ash_h" ]; do _ash_h=${_ash_h%/}; done
+  [ -n "$_ash_h" ] || _ash_h=/
+  _ash_home=${HOME%/}
+  for _ash_bad in / "$_ash_home" /bin /sbin /usr /usr/bin /usr/sbin /usr/local /usr/local/bin \
+                  /etc /lib /lib64 /var /boot /dev /proc /sys /opt; do
+    [ "$_ash_h" = "$_ash_bad" ] && \
+      die_c 1 "refusing to use '$POORIA_HOME' as POORIA_HOME: it is a system or home directory that must not be modified or deleted. Choose a dedicated subdirectory such as \$HOME/.pooria."
+  done
+  if [ -L "$POORIA_HOME" ]; then
+    die_c 1 "refusing symlink POORIA_HOME '$POORIA_HOME'; choose a real directory so cleanup cannot affect another location"
+  fi
+  if [ -e "$POORIA_HOME" ]; then
+    [ -d "$POORIA_HOME" ] || die_c 1 "POORIA_HOME exists but is not a directory: $POORIA_HOME"
+  fi
+}
+
+# Single-quote a string for safe embedding in POSIX shell scripts/profiles.
+shell_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+is_hex_sha256() {
+  case "$1" in
+    ''|*[!0-9a-fA-F]*) return 1 ;;
+  esac
+  [ "${#1}" -eq 64 ]
+}
+
+is_safe_repo_slug() {
+  case "$1" in
+    ''|*..*|/*|*/|*//*|*[!A-Za-z0-9_./-]*) return 1 ;;
+  esac
+  [ "$(printf '%s\n' "$1" | awk -F/ 'NF == 2 && $1 != "" && $2 != "" { print "yes" }')" = yes ]
+}
+
+is_safe_asset_name() {
+  case "$1" in
+    ''|[!A-Za-z0-9]*|*..*|*[!A-Za-z0-9._+-]*) return 1 ;;
+  esac
+  [ "${#1}" -le 255 ]
+}
+
+is_safe_component_name() {
+  case "$1" in
+    ''|[!A-Za-z0-9]*|*..*|*[!A-Za-z0-9_-]*) return 1 ;;
+  esac
+  [ "${#1}" -le 64 ]
+}
+
+is_safe_ref() {
+  case "$1" in
+    ''|/*|*/|*//*|*..*|*[!A-Za-z0-9._/-]*) return 1 ;;
+  esac
+  case "$1" in
+    */./*|*/../*|./*|*/.) return 1 ;;
+  esac
+  return 0
+}
+
+assert_safe_component_name() {
+  if ! is_safe_component_name "$1"; then
+    die_c 2 "invalid component name '$1' — use letters, digits, '_' or '-' only"
+  fi
+}
+
+validate_config() {
+  case "$POORIA_DOWNLOAD_TIMEOUT" in
+    ''|*[!0-9]*|0) die_c 2 "POORIA_DOWNLOAD_TIMEOUT must be a positive integer number of seconds (got '$POORIA_DOWNLOAD_TIMEOUT')" ;;
+  esac
+  if [ -n "$POORIA_MANIFEST_SHA256" ] && ! is_hex_sha256 "$POORIA_MANIFEST_SHA256"; then
+    die_c 2 "POORIA_MANIFEST_SHA256 must be a 64-character hexadecimal digest"
+  fi
+  if [ -n "$POORIA_SOURCE_SHA256" ] && ! is_hex_sha256 "$POORIA_SOURCE_SHA256"; then
+    die_c 2 "POORIA_SOURCE_SHA256 must be a 64-character hexadecimal digest"
+  fi
+  is_safe_repo_slug "$POORIA_SOURCE_REPO" || \
+    die_c 2 "POORIA_SOURCE_REPO must be a safe owner/repository slug (got '$POORIA_SOURCE_REPO')"
+  is_safe_repo_slug "$POORIA_MIRROR_REPO" || \
+    die_c 2 "POORIA_MIRROR_REPO must be a safe owner/repository slug (got '$POORIA_MIRROR_REPO')"
+}
+
 usage() {
   cat <<'EOF'
 pooriaup — POORIA toolchain installer and version manager
@@ -90,6 +227,7 @@ COMMANDS
   rollback              Switch back to the previously active version
   uninstall <version>   Remove an installed version (--all, --purge)
   doctor [--fix]        Run installation health checks (repair with --fix)
+  repair [version]      Reinstall a broken version from verified artifacts
   component <sub>       Manage optional components: list | install <n> | uninstall <n>
   selftest              Run built-in integrity checks of this installation
   version               Print pooriaup's own version
@@ -118,6 +256,9 @@ ENVIRONMENT
   POORIA_SOURCE_REPO     Source repository (default: xpoorib/pooria-language)
   POORIA_MIRROR_REPO     Prebuilt mirror repository (default: xpoorib/pooria-installer)
   POORIA_MANIFEST_SHA256 Pin the expected manifest SHA-256 (supply-chain audit)
+  POORIA_SOURCE_SHA256   Required SHA-256 for a remote codeload source archive
+  POORIA_DOWNLOAD_TIMEOUT Download ceiling in seconds (default: 600)
+  POORIA_CODELOAD        Source archive base URL (default: codeload.github.com)
   GITHUB_TOKEN           Optional GitHub API token (raises rate limits)
 
 EXAMPLES
@@ -173,6 +314,13 @@ require_supported_platform() {
 
 # ----------------------------------------------------------------- home layout
 home_init() {
+  for _hi_d in bin versions cache staging log components history; do
+    _hi_p="$POORIA_HOME/$_hi_d"
+    [ ! -L "$_hi_p" ] || die_c 1 "refusing managed directory symlink: $_hi_p"
+    if [ -e "$_hi_p" ] && [ ! -d "$_hi_p" ]; then
+      die_c 1 "managed path exists but is not a directory: $_hi_p"
+    fi
+  done
   mkdir -p "$POORIA_HOME/bin" "$POORIA_HOME/versions" "$POORIA_HOME/cache" \
            "$POORIA_HOME/staging" "$POORIA_HOME/log" "$POORIA_HOME/components" \
            "$POORIA_HOME/history" 2>/dev/null || die_c 1 "cannot create $POORIA_HOME (permission denied?)"
@@ -207,20 +355,50 @@ settings_set() { # key value
 }
 
 active_version() {
-  if [ -f "$POORIA_HOME/active" ]; then
-    cat "$POORIA_HOME/active" 2>/dev/null
+  if [ -f "$POORIA_HOME/active" ] && [ ! -L "$POORIA_HOME/active" ]; then
+    _av_v=$(cat "$POORIA_HOME/active" 2>/dev/null)
+    if ! is_safe_version "$_av_v"; then
+      warn "ignoring unsafe active version metadata in $POORIA_HOME/active; run: pooriaup repair or reinstall"
+      return 0
+    fi
+    printf '%s\n' "$_av_v"
   fi
 }
 
 set_active() { # version (atomic)
-  _sa_tmp="$POORIA_HOME/active.tmp.$$"
-  printf '%s\n' "$1" > "$_sa_tmp"
-  mv -f "$_sa_tmp" "$POORIA_HOME/active"
+  _sa_dest="$POORIA_HOME/active"
+  _sa_tmp=$(mktemp "$POORIA_HOME/active.tmp.XXXXXX") || \
+    die_c 1 "could not create active metadata temporary file in $POORIA_HOME"
+  if ! printf '%s\n' "$1" > "$_sa_tmp"; then
+    rm -f "$_sa_tmp"
+    die_c 1 "could not write active metadata temporary file"
+  fi
+  if [ -L "$_sa_dest" ]; then
+    # Replace the link itself; never write through it to another location.
+    if ! rm -f "$_sa_dest"; then
+      rm -f "$_sa_tmp"
+      die_c 1 "could not replace active metadata link $_sa_dest"
+    fi
+  elif [ -e "$_sa_dest" ] && [ ! -f "$_sa_dest" ]; then
+    rm -f "$_sa_tmp"
+    die_c 1 "refusing to replace unsafe active metadata target: $_sa_dest"
+  fi
+  if ! mv -f "$_sa_tmp" "$_sa_dest"; then
+    rm -f "$_sa_tmp"
+    die_c 1 "could not activate POORIA version metadata at $_sa_dest"
+  fi
 }
 
-version_dir() { echo "$POORIA_HOME/versions/$1"; }
+version_dir() {
+  assert_safe_version "$1" || return $?
+  printf '%s\n' "$POORIA_HOME/versions/$1"
+}
 
-is_installed() { [ -d "$(version_dir "$1")" ] && [ -f "$(version_dir "$1")/.pooria-release" ]; }
+is_installed() {
+  _ii_dir=$(version_dir "$1") || return 1
+  [ -d "$_ii_dir" ] && [ ! -L "$_ii_dir" ] && \
+    [ -f "$_ii_dir/.pooria-release" ] && [ ! -L "$_ii_dir/.pooria-release" ]
+}
 
 history_push() { # version — append most recent last, de-duplicated, capped
   _hp_h="$POORIA_HOME/history/active.log"
@@ -286,39 +464,59 @@ staging_clean() { # remove leftovers from interrupted installs (lock held)
 # ------------------------------------------------------------------ utilities
 now_epoch() { date +%s; }
 
-sha256_of() { # file → hex digest on stdout
-  if have sha256sum; then sha256sum "$1" | awk '{print $1}'
-  elif have shasum;   then shasum -a 256 "$1" | awk '{print $1}'
-  elif have openssl;  then openssl dgst -sha256 "$1" | awk '{print $NF}'
+sha256_of() { # file → lowercase hex digest on stdout
+  _so_out=""
+  if have sha256sum; then _so_out=$(sha256sum "$1" | awk '{print $1}')
+  elif have shasum;   then _so_out=$(shasum -a 256 "$1" | awk '{print $1}')
+  elif have openssl;  then _so_out=$(openssl dgst -sha256 "$1" | awk '{print $NF}')
   else die_c 1 "no SHA-256 tool found (need sha256sum, shasum, or openssl) — refusing to install unverified artifacts."
   fi
+  _so_out=$(printf '%s' "$_so_out" | tr 'A-F' 'a-f')
+  if ! is_hex_sha256 "$_so_out"; then
+    die_c 1 "could not compute a valid SHA-256 digest for $1 (tool returned '$_so_out')"
+  fi
+  printf '%s\n' "$_so_out"
 }
 
 require_downloader() {
   have curl || have wget || die_c 3 "neither curl nor wget found. Install one of them and re-run."
 }
 
+# Atomic download: writes to a sibling .part file and only publishes the
+# destination once the transfer completes successfully. An interrupted or
+# truncated transfer never leaves a half-written cache/staging artifact.
 download() { # url dest
   _dl_url=$1; _dl_dest=$2
+  _dl_part="$_dl_dest.part.$$"
+  rm -f "$_dl_part"
+  _dl_ok=0
   case "$_dl_url" in
-    file://*) cp "${_dl_url#file://}" "$_dl_dest" && return 0 ;;
-    http://*|https://*) : ;;
+    file://*)
+      if cp "${_dl_url#file://}" "$_dl_part" 2>/dev/null; then _dl_ok=1; fi ;;
+    http://*|https://*)
+      if have curl; then
+        if [ -t 1 ] && [ "$_VERBOSE" -eq 0 ]; then _dl_p="--progress-bar"; else _dl_p="--silent"; fi
+        if curl -fL --retry 3 --retry-delay 1 --connect-timeout 10 \
+             --max-time "$POORIA_DOWNLOAD_TIMEOUT" \
+             --speed-limit 1024 --speed-time 60 \
+             $_dl_p -H "User-Agent: pooriaup/$POORIAUP_VERSION" \
+             -o "$_dl_part" "$_dl_url"; then _dl_ok=1; fi
+      elif have wget; then
+        if wget -q -T "$POORIA_DOWNLOAD_TIMEOUT" -O "$_dl_part" "$_dl_url"; then _dl_ok=1; fi
+      else
+        rm -f "$_dl_part"
+        die_c 3 "neither curl nor wget found."
+      fi ;;
     *)
       # plain local path (offline bundles, test mirrors)
-      [ -f "$_dl_url" ] || { err "local file not found: $_dl_url"; return 1; }
-      cp "$_dl_url" "$_dl_dest" && return 0 ;;
+      if [ -f "$_dl_url" ] && cp "$_dl_url" "$_dl_part" 2>/dev/null; then _dl_ok=1
+      else err "local file not found: $_dl_url"; fi ;;
   esac
-  if have curl; then
-    if [ -t 1 ] && [ "$_VERBOSE" -eq 0 ]; then _dl_p="--progress-bar"; else _dl_p="--silent"; fi
-    curl -fL --retry 3 --retry-delay 1 --connect-timeout 10 \
-         --speed-limit 1024 --speed-time 60 \
-         $_dl_p -H "User-Agent: pooriaup/$POORIAUP_VERSION" \
-         -o "$_dl_dest" "$_dl_url"
-  elif have wget; then
-    wget -q -T 60 -O "$_dl_dest" "$_dl_url"
-  else
-    die_c 3 "neither curl nor wget found."
+  if [ "$_dl_ok" -eq 1 ] && [ -s "$_dl_part" ]; then
+    mv -f "$_dl_part" "$_dl_dest" && return 0
   fi
+  rm -f "$_dl_part"
+  return 1
 }
 
 # fetch a URL (or local path) to stdout
@@ -371,19 +569,47 @@ gh_api() { # api path → stdout
 semver_parts() {
   _sp_v=$1
   _sp_v=${_sp_v#v}
-  _sp_pre=""
   case "$_sp_v" in
-    *-*) _sp_pre=${_sp_v#*-}; _sp_v=${_sp_v%%-*} ;;
+    ''|*[!A-Za-z0-9.+-]*) return 1 ;;
   esac
-  _sp_v=${_sp_v%%+*}   # drop build metadata
+  _sp_pre=""
+  # Validate and remove build metadata before separating the prerelease.
+  case "$_sp_v" in
+    *+*)
+      _sp_build=${_sp_v#*+}
+      [ -n "$_sp_build" ] || return 1
+      case "$_sp_build" in
+        *+*|*..*|.*|*.|*[!A-Za-z0-9.+-]*) return 1 ;;
+      esac
+      _sp_v=${_sp_v%%+*}
+      ;;
+  esac
+  case "$_sp_v" in
+    *-*)
+      _sp_pre=${_sp_v#*-}; _sp_v=${_sp_v%%-*}
+      [ -n "$_sp_pre" ] || return 1
+      case "$_sp_pre" in
+        *..*|.*|*.|*[!A-Za-z0-9.-]*) return 1 ;;
+      esac
+      ;;
+  esac
+  _sp_n=$(printf '%s\n' "$_sp_v" | awk -F. '{print NF}')
+  case "$_sp_n" in 1|2|3) : ;; *) return 1 ;; esac
   _sp_major=$(printf '%s' "$_sp_v" | cut -d. -f1)
   _sp_minor=$(printf '%s' "$_sp_v" | cut -d. -f2)
   _sp_patch=$(printf '%s' "$_sp_v" | cut -d. -f3)
-  case "$_sp_major$_sp_minor$_sp_patch" in
-    ''|*[!0-9]*) return 1 ;;
-  esac
-  _sp_minor=${_sp_minor:-0}; _sp_patch=${_sp_patch:-0}
-  printf '%s %s %s %s\n' "${_sp_major:-0}" "$_sp_minor" "$_sp_patch" "$_sp_pre"
+  case "$_sp_major" in ''|*[!0-9]*) return 1 ;; esac
+  if [ "$_sp_n" -gt 1 ]; then
+    case "$_sp_minor" in ''|*[!0-9]*) return 1 ;; esac
+  else
+    _sp_minor=0
+  fi
+  if [ "$_sp_n" -gt 2 ]; then
+    case "$_sp_patch" in ''|*[!0-9]*) return 1 ;; esac
+  else
+    _sp_patch=0
+  fi
+  printf '%s %s %s %s\n' "$_sp_major" "$_sp_minor" "$_sp_patch" "$_sp_pre"
 }
 
 is_semver() { semver_parts "$1" >/dev/null 2>&1; }
@@ -538,16 +764,24 @@ dist_base_url() {
     _db_ob=$POORIA_OFFLINE
     case "$_db_ob" in
       *.tar.gz|*.tgz)
-        _db_x="$POORIA_HOME/staging/offline-$$"
-        mkdir -p "$_db_x"
-        tar -xzf "$_db_ob" -C "$_db_x" 2>/dev/null || die_c 4 "cannot extract offline bundle: $_db_ob"
-        if [ -f "$_db_x/channel-stable.txt" ] || [ -f "$_db_x/versions.txt" ]; then
-          _db_result=$_db_x
-        else
-          _db_sub=$(find "$_db_x" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -n 1)
-          [ -n "$_db_sub" ] || die_c 4 "offline bundle has no content: $_db_ob"
-          _db_result=$_db_sub
+        [ -f "$_db_ob" ] || die_c 4 "offline bundle does not exist: $_db_ob"
+        [ -f "$_db_ob.sha256" ] || \
+          die_c 4 "offline bundle has no checksum sidecar ($_db_ob.sha256) — refusing to extract unverified content"
+        _db_want=$(awk '{print $1; exit}' "$_db_ob.sha256")
+        _db_side_file=$(awk 'NR==1 {print $2; exit}' "$_db_ob.sha256")
+        if [ -n "$_db_side_file" ] && [ "$_db_side_file" != "$(basename "$_db_ob")" ] && \
+           [ "$_db_side_file" != "*$(basename "$_db_ob")" ]; then
+          die_c 4 "offline bundle checksum sidecar names '$_db_side_file' instead of $(basename "$_db_ob")"
         fi
+        _VS_QUIET=1 verify_sha256 "$_db_ob" "$_db_want" "offline bundle $(basename "$_db_ob") (.sha256)"
+        _db_top=$(archive_list_validated "$_db_ob") || exit 4
+        _db_x="$POORIA_HOME/staging/offline-$$"
+        rm -rf "$_db_x"
+        mkdir -p "$_db_x" || die_c 1 "cannot create offline extraction directory"
+        tar -xzf "$_db_ob" -C "$_db_x" 2>/dev/null || die_c 4 "cannot extract offline bundle: $_db_ob"
+        _db_result="$_db_x/$_db_top"
+        [ -d "$_db_result" ] && [ ! -L "$_db_result" ] || \
+          die_c 4 "offline bundle layout is invalid: missing $_db_top/"
         ;;
       *)
         [ -e "$_db_ob" ] || die_c 4 "offline path does not exist: $_db_ob"
@@ -592,41 +826,69 @@ manifest_get() { # manifest-file key default → value
 # ---------------------------------------------------------------- checksums
 verify_sha256() { # file expected_hex context
   _vs_f=$1; _vs_want=$2; _vs_ctx=$3
-  [ -n "$_vs_want" ] || die_c 4 "internal: no expected SHA-256 for $_vs_ctx"
   _vs_got=$(sha256_of "$_vs_f")
   _vs_want=$(printf '%s' "$_vs_want" | tr 'A-F' 'a-f')
+  if ! is_hex_sha256 "$_vs_want"; then
+    die_c 4 "invalid SHA-256 checksum for $_vs_ctx (expected a 64-character hex digest, got '$_vs_want') — refusing to install unverified artifacts."
+  fi
   if [ "$_vs_got" != "$_vs_want" ]; then
     err "SHA-256 mismatch for $_vs_ctx"
     err "  expected: $_vs_want"
     err "  actual:   $_vs_got"
     err "the download is corrupt or tampered with — not installing it."
+    err "recovery: re-run the installer; if it persists, re-download from the official release"
+    err "          (or re-sync your mirror's .sha256/.manifest files) and verify the hashes."
     rm -f "$_vs_f"
     exit 4
   fi
-  ok "SHA-256 verified ($(printf '%.12s…' "$_vs_got")) $_vs_ctx"
+  if [ "${_VS_QUIET:-0}" -eq 0 ]; then
+    ok "SHA-256 verified ($(printf '%.12s…' "$_vs_got")) $_vs_ctx"
+  fi
 }
 
 # verify_artifact <file> <manifest-file-or-empty> <asset-name>
-# Cross-checks: .sha256 sidecar (if present), manifest sha256 (if present),
-# POORIA_MANIFEST_SHA256 pin (manifest itself). At least one checksum source
-# must exist, otherwise installation fails closed.
+# Cross-checks: .sha256 sidecar (if present), manifest sha256/asset/size (if
+# present), POORIA_MANIFEST_SHA256 pin (manifest itself). At least one valid
+# checksum source must exist, otherwise installation fails closed.
 verify_artifact() {
   _va_file=$1; _va_mf=$2; _va_asset=$3
   _va_ctx=$(basename "$_va_file")
   _va_mf_hash=""
-  if [ -n "$_va_mf" ] && [ -f "$_va_mf" ]; then
-    if [ -n "$POORIA_MANIFEST_SHA256" ]; then
-      _va_mh=$(sha256_of "$_va_mf")
-      if [ "$_va_mh" != "$(printf '%s' "$POORIA_MANIFEST_SHA256" | tr 'A-F' 'a-f')" ]; then
-        die_c 4 "manifest checksum pin mismatch for $(basename "$_va_mf") (expected $POORIA_MANIFEST_SHA256, got $_va_mh)"
-      fi
-      ok "manifest matches pinned SHA-256"
+  if [ -n "$POORIA_MANIFEST_SHA256" ]; then
+    if [ -z "$_va_mf" ] || [ ! -f "$_va_mf" ]; then
+      die_c 4 "manifest checksum pin is set (POORIA_MANIFEST_SHA256) but no manifest was downloaded for $_va_ctx — refusing to install unverified artifacts."
     fi
+    _va_mh=$(sha256_of "$_va_mf")
+    if [ "$_va_mh" != "$(printf '%s' "$POORIA_MANIFEST_SHA256" | tr 'A-F' 'a-f')" ]; then
+      die_c 4 "manifest checksum pin mismatch for $(basename "$_va_mf") (expected $POORIA_MANIFEST_SHA256, got $_va_mh)"
+    fi
+    ok "manifest matches pinned SHA-256"
+  fi
+  if [ -n "$_va_mf" ] && [ -f "$_va_mf" ]; then
     _va_mf_hash=$(manifest_get "$_va_mf" sha256)
+    _va_mf_asset=$(manifest_get "$_va_mf" asset)
+    _va_mf_size=$(manifest_get "$_va_mf" size)
+    if [ -n "$_va_mf_asset" ] && [ "$_va_mf_asset" != "$_va_asset" ]; then
+      die_c 4 "manifest asset '$_va_mf_asset' does not match downloaded '$_va_asset' — refusing to install."
+    fi
+    if [ -n "$_va_mf_size" ]; then
+      case "$_va_mf_size" in
+        ''|*[!0-9]*) die_c 4 "invalid manifest size '$_va_mf_size' for $_va_ctx" ;;
+      esac
+      _va_actual_size=$(wc -c < "$_va_file" | tr -d ' ')
+      if [ "$_va_mf_size" != "$_va_actual_size" ]; then
+        die_c 4 "download size mismatch for $_va_ctx (manifest says $_va_mf_size bytes, got $_va_actual_size) — the transfer was truncated or corrupted."
+      fi
+    fi
   fi
   _va_side=""
   if [ -f "$_va_file.sha256" ]; then
     _va_side=$(awk '{print $1; exit}' "$_va_file.sha256")
+    _va_side_file=$(awk 'NR==1 {print $2; exit}' "$_va_file.sha256")
+    if [ -n "$_va_side_file" ] && [ "$_va_side_file" != "$_va_asset" ] && \
+       [ "$_va_side_file" != "*$_va_asset" ]; then
+      die_c 4 "checksum sidecar names '$_va_side_file' but '$_va_asset' was downloaded — refusing to install."
+    fi
   fi
   if [ -z "$_va_mf_hash" ] && [ -z "$_va_side" ]; then
     die_c 4 "no checksum available for $_va_ctx (missing .sha256 and manifest sha256). Refusing to install unverified artifacts. See docs/RELEASES.md."
@@ -643,25 +905,32 @@ verify_artifact() {
 }
 
 # ------------------------------------------------------------ archive safety
-# List members, validate every path, reject unsafe archives outright.
-# Prints the single top-level directory on stdout; dies on any violation.
-archive_list_validated() { # archive
-  _alv_arc=$1
-  _alv_list=$(mktemp "${TMPDIR:-/tmp}/pooriaup-list.XXXXXX") || die_c 1 "mktemp failed"
-  case "$_alv_arc" in
-    *.tar.gz|*.tgz) tar -tzf "$_alv_arc" > "$_alv_list" 2>/dev/null \
-                      || { rm -f "$_alv_list"; die_c 4 "cannot read archive $_alv_arc (corrupt?)"; } ;;
-    *.tar)          tar -tf  "$_alv_arc" > "$_alv_list" 2>/dev/null \
-                      || { rm -f "$_alv_list"; die_c 4 "cannot read archive $_alv_arc (corrupt?)"; } ;;
-    *)              rm -f "$_alv_list"; die_c 4 "unsupported archive format: $_alv_arc (expected .tar.gz)" ;;
+# Validate every member path of a tarball (absolute paths, "..", symlinks
+# and special files are rejected). Prints the member list on stdout.
+archive_members_validated() { # archive
+  _amv_arc=$1
+  _amv_list=$(mktemp "${TMPDIR:-/tmp}/pooriaup-list.XXXXXX") || die_c 1 "mktemp failed"
+  case "$_amv_arc" in
+    *.tar.gz|*.tgz) tar -tzf "$_amv_arc" > "$_amv_list" 2>/dev/null \
+                      || { rm -f "$_amv_list"; die_c 4 "cannot read archive $_amv_arc (corrupt or truncated?)"; } ;;
+    *.tar)          tar -tf  "$_amv_arc" > "$_amv_list" 2>/dev/null \
+                      || { rm -f "$_amv_list"; die_c 4 "cannot read archive $_amv_arc (corrupt or truncated?)"; } ;;
+    *)              rm -f "$_amv_list"; die_c 4 "unsupported archive format: $_amv_arc (expected .tar.gz)" ;;
   esac
-  if [ ! -s "$_alv_list" ]; then
-    rm -f "$_alv_list"
-    die_c 4 "archive $_alv_arc is empty"
+  if [ ! -s "$_amv_list" ]; then
+    rm -f "$_amv_list"
+    die_c 4 "archive $_amv_arc is empty"
   fi
-  # validate every member path (absolute paths, "..", and — because a
-  # newline inside a name splits into two lines here — any fragment that
-  # looks unsafe also gets rejected: the check fails closed)
+  # symlinks/hardlinks/devices can escape the extraction root even with safe
+  # names; toolchain and offline bundle releases never contain them.
+  case "$_amv_arc" in
+    *.tar.gz|*.tgz) _amv_tv="tar -tvzf" ;;
+    *.tar)          _amv_tv="tar -tvf" ;;
+  esac
+  if $_amv_tv "$_amv_arc" 2>/dev/null | grep -qE '^[lhbcps]'; then
+    rm -f "$_amv_list"
+    die_c 4 "unsafe archive $_amv_arc rejected (contains symlinks or special file members)"
+  fi
   if ! awk '
       BEGIN { bad = 0 }
       {
@@ -674,13 +943,25 @@ archive_list_validated() { # archive
         }
       }
       END { exit bad }
-    ' "$_alv_list"; then
-    rm -f "$_alv_list"
-    die_c 4 "unsafe archive $_alv_arc rejected (absolute path or '..' member)"
+    ' "$_amv_list"; then
+    rm -f "$_amv_list"
+    die_c 4 "unsafe archive $_amv_arc rejected (absolute path or '..' member)"
   fi
+  cat "$_amv_list"
+  rm -f "$_amv_list"
+}
+
+# List members, validate every path, reject unsafe archives outright.
+# Prints the single top-level directory on stdout; dies on any violation.
+archive_list_validated() { # archive
+  _alv_arc=$1
+  _alv_list=$(archive_members_validated "$_alv_arc") || exit 4
   # single top-level directory?
-  _alv_tops=$(awk -F/ '{print $1}' "$_alv_list" | sort -u | grep -v '^\.$' || true)
-  rm -f "$_alv_list"
+  _alv_tops=$(printf '%s\n' "$_alv_list" | awk '{
+    p = $0
+    while (substr(p, 1, 2) == "./") p = substr(p, 3)
+    if (p != "") { n = split(p, parts, "/"); print parts[1] }
+  }' | sort -u)
   _alv_n=$(printf '%s\n' "$_alv_tops" | grep -c . || true)
   if [ "$_alv_n" -ne 1 ]; then
     die_c 4 "archive $_alv_arc must contain exactly one top-level directory (found: $(printf '%s' "$_alv_tops" | tr '\n' ' '))"
@@ -713,6 +994,7 @@ normalize_version() {
       if is_semver "${_nv_v#v}"; then printf '%s\n' "${_nv_v#v}"; return 0; fi
       ;;
   esac
+  assert_safe_version "$_nv_v" || return $?
   printf '%s\n' "$_nv_v"
 }
 
@@ -750,12 +1032,11 @@ latest_release_for_channel() { # channel os arch need_asset(1|0)
         *)          continue ;;
       esac
       is_semver "$_lrc_tag" || continue
+      is_safe_version "$_lrc_tag" || continue
       if [ "$_lrc_ch" = "stable" ]; then
-        # stable channel excludes tags carrying a prerelease identifier
-        case "$_lrc_tag" in
-          *-*[!0-9]*) continue ;;
-          *-*) continue ;;
-        esac
+        # Stable releases never carry a prerelease identifier, even when a
+        # release was incorrectly marked as non-prerelease in the API.
+        case "$_lrc_tag" in *-*) continue ;; esac
       fi
       if [ "$_lrc_need" -eq 1 ]; then
         _lrc_want=$(asset_name_for "${_lrc_tag#v}" "$_lrc_os" "$_lrc_arch")
@@ -792,35 +1073,143 @@ source_commit_sha() { # repo ref → sha (40) or empty
     }'
 }
 
+# ------------------------------------------------- compiler compatibility
+# pooria-language/Makefile builds with `-std=c11` and generates
+# src/stdlib_gen.c via `$(PYTHON) tools/embed.py`. Verify a compatible
+# compiler AND Python 3 up front, prefer CC/PYTHON from the environment,
+# and pass the selected tools explicitly to `make`.
+compiler_major_minor() { # "gcc (Debian 12.2.0)" → "12 2"
+  printf '%s\n' "$1" | grep -Eo '[0-9]+\.[0-9]+' | head -n 1 | tr '.' ' '
+}
+
+compiler_acceptable() { # candidate → sets BUILD_CC, or returns 1 with reason in BUILD_CC_REASON
+  _ca_cand=$1
+  BUILD_CC_REASON=""
+  _ca_ver=$("$_ca_cand" --version 2>&1 | head -n 1 || true)
+  if [ -z "$_ca_ver" ]; then
+    BUILD_CC_REASON="could not determine version of $_ca_cand"
+    return 1
+  fi
+  _ca_pair=$(compiler_major_minor "$_ca_ver")
+  [ -n "$_ca_pair" ] || { BUILD_CC_REASON="could not parse compiler version: $_ca_ver"; return 1; }
+  _ca_major=${_ca_pair%% *}; _ca_minor=${_ca_pair#* }
+  case "$_ca_ver" in
+    *Apple*clang*|*Apple\ LLVM*)
+      _ca_min=$MIN_APPLE_CLANG_MAJOR; _ca_name="Apple Clang" ;;
+    *clang*|*Clang*)
+      _ca_min=$MIN_CLANG_MAJOR; _ca_name="Clang" ;;
+    *gcc*|*GCC*|*MinGW*)
+      _ca_min=$MIN_GCC_MAJOR; _ca_name="GCC" ;;
+    *)
+      # unknown compiler: rely on the C11 compile probe below
+      _ca_min=0; _ca_name="C compiler" ;;
+  esac
+  if [ "$_ca_major" -lt "$_ca_min" ] 2>/dev/null; then
+    BUILD_CC_REASON="$_ca_name $_ca_major.$_ca_minor is too old (need >= $_ca_min.0 for C11 toolchain builds)"
+    return 1
+  fi
+  BUILD_CC="$_ca_cand"
+  BUILD_CC_DESC="$_ca_name $_ca_major.$_ca_minor ($_ca_cand)"
+  return 0
+}
+
+select_build_tools() { # sets BUILD_CC, BUILD_PYTHON
+  BUILD_CC=""; BUILD_CC_DESC=""; BUILD_CC_REASON=""
+  BUILD_PYTHON=""
+
+  _sbt_os=$(host_os)
+  _sbt_make=""; _sbt_py=""; _sbt_cc=""
+  if have make; then _sbt_make=make
+  elif have mingw32-make; then _sbt_make=mingw32-make
+  else die_c 8 "building from source requires 'make' (and a C compiler). macOS: 'xcode-select --install'; Debian/Ubuntu: 'sudo apt-get install build-essential'; Windows: install MSYS2 UCRT64."
+  fi
+  BUILD_MAKE=$_sbt_make
+
+  if [ -n "${PYTHON:-}" ]; then
+    if have "$PYTHON"; then _sbt_py=$PYTHON
+    else die_c 8 "PYTHON is set to '$PYTHON' but that command was not found (need Python 3 for tools/embed.py)."
+    fi
+  elif have python3; then _sbt_py=python3
+  elif have python; then _sbt_py=python
+  else die_c 8 "building from source requires Python 3 (tools/embed.py generates the embedded standard library). Install python3 and re-run."
+  fi
+  _sbt_pyv=$("$_sbt_py" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || true)
+  _sbt_py_major=${_sbt_pyv%%.*}
+  if [ -z "$_sbt_py_major" ] || [ "$_sbt_py_major" -lt "$MIN_PYTHON_MAJOR" ] 2>/dev/null; then
+    die_c 8 "found Python '$_sbt_pyv' at $_sbt_py, but Python 3 is required to build POORIA (tools/embed.py)."
+  fi
+  BUILD_PYTHON=$_sbt_py
+
+  if [ -n "${CC:-}" ]; then
+    if ! have "$CC"; then die_c 8 "CC is set to '$CC' but that compiler was not found."
+    elif compiler_acceptable "$CC"; then :
+    else die_c 8 "$BUILD_CC_REASON — set CC to a supported compiler or install a newer toolchain."
+    fi
+  else
+    case "$_sbt_os" in
+      macos) _sbt_candidates="clang cc gcc" ;;
+      *)     _sbt_candidates="gcc cc clang" ;;
+    esac
+    _sbt_reasons=""
+    for _sbt_c in $_sbt_candidates; do
+      if have "$_sbt_c"; then
+        if compiler_acceptable "$_sbt_c"; then break; fi
+        _sbt_reasons="$_sbt_reasons; $BUILD_CC_REASON"
+      fi
+    done
+    [ -n "$BUILD_CC" ] || die_c 8 "no compatible C11 compiler found (need GCC >= $MIN_GCC_MAJOR or Clang >= $MIN_CLANG_MAJOR / Apple Clang >= $MIN_APPLE_CLANG_MAJOR).$_sbt_reasons Install: 'sudo apt-get install build-essential' (Linux), 'xcode-select --install' (macOS), or MSYS2 UCRT64 (Windows)."
+  fi
+
+  # Compile-only C11 capability probe. Never executes the resulting object.
+  _sbt_probe=$(mktemp "${TMPDIR:-/tmp}/pooriaup-cc.XXXXXX") || die_c 1 "mktemp failed"
+  printf '#include <stdint.h>\n#include <stdatomic.h>\nint pooria_probe(void) { return (int)sizeof(uint64_t); }\n' > "$_sbt_probe.c"
+  if ! "$BUILD_CC" -std=c11 -c "$_sbt_probe.c" -o "$_sbt_probe.o" > "$_sbt_probe.log" 2>&1; then
+    err "compiler compatibility probe failed for $BUILD_CC_DESC (C11 / stdatomic.h / stdint.h):"
+    tail -n 10 "$_sbt_probe.log" >&2 || true
+    rm -f "$_sbt_probe" "$_sbt_probe.c" "$_sbt_probe.o" "$_sbt_probe.log"
+    die_c 8 "compiler '$BUILD_CC_DESC' cannot compile POORIA's C11 sources — install a newer GCC/Clang or set CC to a compatible compiler."
+  fi
+  rm -f "$_sbt_probe" "$_sbt_probe.c" "$_sbt_probe.o" "$_sbt_probe.log"
+  info "build tools: $BUILD_CC_DESC, Python $_sbt_py_major ($BUILD_PYTHON), $BUILD_MAKE"
+}
+
 # build_from_source <ref> <stage-dir>
 # → stages <stage>/pooria-src-<os>-<arch>/{por,...} and writes the resolved
 # version into <stage>/.built-version (never via stdout: callers capture it).
 build_from_source() {
   _bs_ref=$1; _bs_stage=$2
+  is_safe_ref "$_bs_ref" || die_c 2 "unsafe source ref '$_bs_ref'"
+  is_safe_repo_slug "$POORIA_SOURCE_REPO" || die_c 2 "unsafe source repository '$POORIA_SOURCE_REPO'"
   require_downloader
-  have make || die_c 8 "building from source requires 'make' (and a C compiler). Install build tools first."
-  if ! have cc && ! have gcc && ! have clang; then
-    die_c 8 "building from source requires a C compiler (cc, gcc, or clang)."
-  fi
+  select_build_tools
   _bs_sha=$(source_commit_sha "$POORIA_SOURCE_REPO" "$_bs_ref" || true)
   if [ -n "$_bs_sha" ]; then
-    _bs_url="$POORIA_Codeload/$POORIA_SOURCE_REPO/tar.gz/$_bs_sha"
+    _bs_url="$POORIA_CODELOAD/$POORIA_SOURCE_REPO/tar.gz/$_bs_sha"
   else
-    _bs_url="$POORIA_Codeload/$POORIA_SOURCE_REPO/tar.gz/refs/heads/$_bs_ref"
+    _bs_url="$POORIA_CODELOAD/$POORIA_SOURCE_REPO/tar.gz/refs/heads/$_bs_ref"
     warn "could not resolve '$_bs_ref' to a commit — building from the moving ref"
   fi
   info "downloading source: $POORIA_SOURCE_REPO@${_bs_sha:-$_bs_ref}"
   _bs_tar="$_bs_stage/.src.tar.gz"
   download "$_bs_url" "$_bs_tar" || die_c 3 "source download failed: $_bs_url"
+  # codeload does not publish an independent .sha256 sidecar. Never compile
+  # or run an unverified remote source archive; require an explicit pin.
+  if [ -z "$POORIA_SOURCE_SHA256" ]; then
+    die_c 4 "remote source archive is not checksum-verified — set POORIA_SOURCE_SHA256 to its expected SHA-256, or use a prebuilt release with --no-build"
+  fi
+  verify_sha256 "$_bs_tar" "$POORIA_SOURCE_SHA256" "source archive $POORIA_SOURCE_REPO@$_bs_ref"
   _bs_root="$_bs_stage/.src"
   mkdir -p "$_bs_root"
+  _bs_archive_top=$(archive_list_validated "$_bs_tar") || exit 4
   tar -xzf "$_bs_tar" -C "$_bs_root" 2>/dev/null || die_c 4 "source archive extraction failed"
   rm -f "$_bs_tar"
-  _bs_dir=$(find "$_bs_root" -mindepth 1 -maxdepth 1 -type d | head -n 1)
-  [ -n "$_bs_dir" ] || die_c 4 "source archive layout unexpected"
-  ( cd "$_bs_dir" && make ) > "$_bs_stage/build.log" 2>&1 || {
+  _bs_dir="$_bs_root/$_bs_archive_top"
+  [ -d "$_bs_dir" ] && [ ! -L "$_bs_dir" ] || die_c 4 "source archive layout unexpected"
+  [ -f "$_bs_dir/Makefile" ] || die_c 4 "downloaded source has no Makefile: $_bs_dir"
+  ( cd "$_bs_dir" && CC="$BUILD_CC" PYTHON="$BUILD_PYTHON" "$BUILD_MAKE" ) > "$_bs_stage/build.log" 2>&1 || {
     err "source build failed — last lines of the build log:"
     tail -n 20 "$_bs_stage/build.log" >&2 || true
+    err "recovery: install a compatible C11 toolchain, or use a prebuilt release with: pooriaup install --no-build"
     exit 8
   }
   [ -f "$_bs_dir/por" ] || die_c 8 "build finished but ./por was not produced"
@@ -835,6 +1224,7 @@ build_from_source() {
     printf 'source-ref=%s\n' "$_bs_ref"
     printf 'source-sha=%s\n' "${_bs_sha:-unknown}"
   } > "$_bs_stage/$_bs_top/.pooria-source"
+  write_toolchain_integrity "$_bs_stage/$_bs_top" || die_c 8 "could not record the built por checksum"
   rm -rf "$_bs_root"
   # resolve the final display version: <por-version>+src.<sha7>
   _bs_porv=$("$_bs_stage/$_bs_top/por" version 2>/dev/null | head -n 1 | tr -d '\r' || true)
@@ -847,8 +1237,16 @@ build_from_source() {
   fi > "$_bs_stage/.built-version"
 }
 
+write_toolchain_integrity() { # dir — record the verified executable digest
+  _wti_d=$1
+  [ -f "$_wti_d/por" ] && [ -x "$_wti_d/por" ] && [ ! -L "$_wti_d/por" ] || return 1
+  _wti_hash=$(sha256_of "$_wti_d/por") || return 1
+  printf 'por=%s\n' "$_wti_hash" > "$_wti_d/.pooria-integrity" || return 1
+}
+
 por_version_of() { # dir → version string or empty
   _pvo_d=$1
+  health_check_toolchain "$_pvo_d" >/dev/null 2>&1 || return 1
   [ -x "$_pvo_d/por" ] || return 1
   _pvo_v=$("$_pvo_d/por" version 2>/dev/null | head -n 1 | tr -d '\r' || true)
   [ -n "$_pvo_v" ] || _pvo_v=$("$_pvo_d/por" --version 2>/dev/null | head -n 1 | tr -d '\r' || true)
@@ -857,13 +1255,35 @@ por_version_of() { # dir → version string or empty
 
 health_check_toolchain() { # dir
   _hc_d=$1
-  if [ ! -x "$_hc_d/por" ]; then
-    err "health check failed: no executable 'por' in $_hc_d"
+  if [ ! -f "$_hc_d/por" ] || [ -L "$_hc_d/por" ] || [ ! -x "$_hc_d/por" ]; then
+    err "health check failed: no regular executable 'por' in $_hc_d"
+    return 1
+  fi
+  _hc_integrity="$_hc_d/.pooria-integrity"
+  if [ ! -f "$_hc_integrity" ] || [ -L "$_hc_integrity" ]; then
+    err "health check failed: missing toolchain integrity metadata in $_hc_d; reinstall from verified artifacts"
+    return 1
+  fi
+  _hc_want=$(manifest_get "$_hc_integrity" por '')
+  if ! is_hex_sha256 "$_hc_want"; then
+    err "health check failed: invalid por checksum metadata in $_hc_d"
+    return 1
+  fi
+  _hc_got=$(sha256_of "$_hc_d/por") || {
+    err "health check failed: cannot checksum por in $_hc_d"
+    return 1
+  }
+  if [ "$_hc_got" != "$_hc_want" ]; then
+    err "health check failed: por checksum mismatch in $_hc_d; the installed binary was changed"
     return 1
   fi
   _hc_out=$("$_hc_d/por" version 2>/dev/null) || \
   _hc_out=$("$_hc_d/por" --version 2>/dev/null) || {
     err "health check failed: 'por version' did not run in $_hc_d (wrong architecture or truncated binary?)"
+    return 1
+  }
+  [ -n "$_hc_out" ] || {
+    err "health check failed: 'por version' produced no output in $_hc_d"
     return 1
   }
   debug "health check output: $_hc_out"
@@ -879,14 +1299,57 @@ write_shims() {
 #!/bin/sh
 # POORIA shim generated by pooriaup — do not edit (run: pooriaup use <version>)
 POORIA_HOME="${POORIA_HOME:-$HOME/.pooria}"
-if [ ! -f "$POORIA_HOME/active" ]; then
+case "$POORIA_HOME" in
+  /*) ;;
+  *) echo "pooriaup: POORIA_HOME must be absolute" >&2; exit 127 ;;
+esac
+case "$POORIA_HOME" in
+  *"/../"*|*"/.."|*"/./"*|*"/.")
+    echo "pooriaup: unsafe POORIA_HOME" >&2; exit 127 ;;
+esac
+if [ ! -f "$POORIA_HOME/active" ] || [ -L "$POORIA_HOME/active" ]; then
   echo "pooriaup: no active POORIA version. Run: pooriaup install" >&2
   exit 127
 fi
 ver=$(cat "$POORIA_HOME/active")
-exe="$POORIA_HOME/versions/$ver/por"
-if [ ! -x "$exe" ]; then
+case "$ver" in
+  ''|.|..|*..*|*[!A-Za-z0-9._+-]*)
+    echo "pooriaup: unsafe active version metadata; run: pooriaup repair" >&2
+    exit 127 ;;
+esac
+vdir="$POORIA_HOME/versions/$ver"
+exe="$vdir/por"
+integrity="$vdir/.pooria-integrity"
+if [ ! -d "$vdir" ] || [ -L "$vdir" ] || [ ! -f "$exe" ] || [ -L "$exe" ] || [ ! -x "$exe" ]; then
   echo "pooriaup: active version '$ver' is missing or broken. Run: pooriaup doctor" >&2
+  exit 127
+fi
+if [ ! -f "$integrity" ] || [ -L "$integrity" ]; then
+  echo "pooriaup: missing por integrity metadata; run: pooriaup repair $ver" >&2
+  exit 127
+fi
+expected=$(awk -F= '$1 == "por" { print $2 }' "$integrity" 2>/dev/null)
+case "$expected" in
+  ''|*[!0-9A-Fa-f]*) echo "pooriaup: invalid por integrity metadata" >&2; exit 127 ;;
+esac
+[ "${#expected}" -eq 64 ] || { echo "pooriaup: invalid por integrity metadata" >&2; exit 127; }
+expected=$(printf '%s' "$expected" | tr 'A-F' 'a-f')
+if command -v sha256sum >/dev/null 2>&1; then
+  actual=$(sha256sum "$exe" 2>/dev/null | awk '{print $1}')
+elif command -v shasum >/dev/null 2>&1; then
+  actual=$(shasum -a 256 "$exe" 2>/dev/null | awk '{print $1}')
+elif command -v openssl >/dev/null 2>&1; then
+  actual=$(openssl dgst -sha256 "$exe" 2>/dev/null | awk '{print $NF}')
+else
+  echo "pooriaup: no SHA-256 tool available; refusing to run an unverified binary" >&2
+  exit 127
+fi
+case "$actual" in
+  ''|*[!0-9A-Fa-f]*) echo "pooriaup: could not verify por" >&2; exit 127 ;;
+esac
+actual=$(printf '%s' "$actual" | tr 'A-F' 'a-f')
+if [ "$actual" != "$expected" ]; then
+  echo "pooriaup: por checksum mismatch; run: pooriaup repair $ver" >&2
   exit 127
 fi
 exec "$exe" "$@"
@@ -901,7 +1364,8 @@ SHIM
         [ -x "$_ws_cb" ] || continue
         _ws_cn=$(basename "$_ws_cb")
         case "$_ws_cn" in *.ps1|*.cmd|*.bat|*.txt|*.md|*.json) continue ;; esac
-        printf '#!/bin/sh\n# pooriaup component shim\nexec "%s" "$@"\n' "$_ws_cb" > "$_ws_bin/$_ws_cn"
+        _ws_q=$(shell_quote "$_ws_cb")
+        printf '#!/bin/sh\n# pooriaup component shim\nexec %s "$@"\n' "$_ws_q" > "$_ws_bin/$_ws_cn"
         chmod 0755 "$_ws_bin/$_ws_cn"
       done
     done
@@ -912,9 +1376,10 @@ SHIM
 path_marker_begin='# >>> pooriaup >>>'
 path_marker_end='# <<< pooriaup <<<'
 
-path_block_for_home() { # POSIX shells — plain export line
-  printf '%s\nexport PATH="%s/bin:$PATH"\n%s\n' \
-    "$path_marker_begin" "${1:-$POORIA_HOME}" "$path_marker_end"
+# All shell startup files that may hold (or previously held) our PATH block.
+rc_files_all() {
+  printf '%s\n' "$HOME/.profile" "$HOME/.bashrc" "$HOME/.bash_profile" \
+                "$HOME/.zshrc" "$HOME/.kshrc" "$HOME/.config/fish/config.fish"
 }
 
 rc_files_for_shell() {
@@ -934,74 +1399,123 @@ path_contains_home_bin() {
   esac
 }
 
+# Strip ONLY complete marker pairs, preserving every other byte of the file
+# (including trailing content after an unmatched begin marker) and the
+# file's existing mode/ownership/symlink target.
+path_strip_blocks() { # file
+  _psb_f=$1
+  [ -f "$_psb_f" ] || return 0
+  grep -qF "$path_marker_begin" "$_psb_f" 2>/dev/null || return 0
+  _psb_tmp="$_psb_f.tmp.$$"
+  # A malformed/incomplete block is a hard stop: never copy the filtered
+  # temporary file over the user's startup file. Complete blocks may remove
+  # the whole file contents; that is valid and must not be treated as error.
+  if ! awk -v b="$path_marker_begin" -v e="$path_marker_end" '
+    $0 == b {
+      if (skip) { bad = 1; exit 1 }
+      skip = 1; next
+    }
+    $0 == e {
+      if (skip) { skip = 0; next }
+      print; next
+    }
+    !skip { print }
+    END { if (skip) bad = 1; exit bad }
+  ' "$_psb_f" > "$_psb_tmp" 2>/dev/null; then
+    rm -f "$_psb_tmp"
+    warn "incomplete or nested pooriaup PATH block in $_psb_f left untouched"
+    return 1
+  fi
+  # Write in place to preserve permissions and symlink targets.
+  if cat "$_psb_tmp" > "$_psb_f" 2>/dev/null; then
+    rm -f "$_psb_tmp"
+    return 0
+  fi
+  rm -f "$_psb_tmp"
+  return 1
+}
+
+path_block_for_home() { # POSIX shells — guarded, quoted, idempotent at runtime
+  _pbf_h=$(shell_quote "${1:-$POORIA_HOME}/bin")
+  printf '%s\ncase ":$PATH:" in\n  *:%s:*) ;;\n  *) export PATH=%s:"$PATH" ;;\nesac\n%s\n' \
+    "$path_marker_begin" "$_pbf_h" "$_pbf_h" "$path_marker_end"
+}
+
 _path_write_block() { # file — remove any old block, append a fresh one
   _pwb_f=$1; _pwb_h=$2
   mkdir -p "$(dirname "$_pwb_f")" 2>/dev/null || true
   [ -f "$_pwb_f" ] || : > "$_pwb_f"
-  if grep -qF "$path_marker_begin" "$_pwb_f" 2>/dev/null; then
-    _pwb_tmp="$_pwb_f.tmp.$$"
-    awk -v b="$path_marker_begin" -v e="$path_marker_end" '
-      $0 == b { skip = 1; next }
-      $0 == e { skip = 0; next }
-      !skip { print }
-    ' "$_pwb_f" > "$_pwb_tmp" && mv -f "$_pwb_tmp" "$_pwb_f"
+  if ! path_strip_blocks "$_pwb_f"; then
+    warn "cannot update PATH block in $_pwb_f (permission denied?) — existing settings left untouched"
+    return 1
   fi
+  _pwb_q=$(shell_quote "$_pwb_h/bin")
   case "$_pwb_f" in
     */fish/config.fish)
       {
         printf '\n%s\n' "$path_marker_begin"
-        printf 'fish_add_path "%s/bin"\n' "$_pwb_h"
+        printf 'if not contains %s $PATH\n    fish_add_path %s\nend\n' "$_pwb_q" "$_pwb_q"
         printf '%s\n' "$path_marker_end"
-      } >> "$_pwb_f"
+      } >> "$_pwb_f" 2>/dev/null || { warn "cannot write PATH block to $_pwb_f"; return 1; }
       ;;
     *)
       {
         printf '\n%s\n' "$path_marker_begin"
-        printf 'export PATH="%s/bin:$PATH"\n' "$_pwb_h"
+        printf 'case ":$PATH:" in\n  *:%s:*) ;;\n  *) export PATH=%s:"$PATH" ;;\nesac\n' "$_pwb_q" "$_pwb_q"
         printf '%s\n' "$path_marker_end"
-      } >> "$_pwb_f"
+      } >> "$_pwb_f" 2>/dev/null || { warn "cannot write PATH block to $_pwb_f"; return 1; }
       ;;
   esac
+  return 0
 }
 
 path_modify() {
   _pm_targets=$( { rc_files_for_shell; printf '%s\n' "$HOME/.profile"; } | sort -u)
+  _pm_changed=0
   while IFS= read -r _pm_f; do
     [ -n "$_pm_f" ] || continue
-    if [ -f "$_pm_f" ] && grep -qF "$POORIA_HOME/bin" "$_pm_f" 2>/dev/null && \
-       grep -qF "$path_marker_begin" "$_pm_f" 2>/dev/null; then
-      # refresh content in case POORIA_HOME changed
-      _path_write_block "$_pm_f" "$POORIA_HOME"
-      debug "PATH block refreshed in $_pm_f"
+    # avoid rewriting identical blocks on repeated installs
+    if [ -f "$_pm_f" ] && grep -qF "$path_marker_begin" "$_pm_f" 2>/dev/null; then
+      _pm_existing=$(awk -v b="$path_marker_begin" -v e="$path_marker_end" \
+        '$0 == b { s=1; next } $0 == e { s=0; next } s { print }' "$_pm_f")
+      _pm_wanted=$(path_block_for_home "$POORIA_HOME" | sed '1d;$d')
+      if [ "$_pm_existing" = "$_pm_wanted" ]; then
+        debug "PATH block already current in $_pm_f"
+        continue
+      fi
+      if _path_write_block "$_pm_f" "$POORIA_HOME"; then
+        debug "PATH block refreshed in $_pm_f"
+        _pm_changed=1
+      fi
       continue
     fi
-    _path_write_block "$_pm_f" "$POORIA_HOME"
-    info "PATH added to $_pm_f"
+    if _path_write_block "$_pm_f" "$POORIA_HOME"; then
+      info "PATH added to $_pm_f"
+      _pm_changed=1
+    fi
   done <<EOF
 $_pm_targets
 EOF
+  return 0
 }
 
 path_unmodify() {
-  _pu_targets=$(printf '%s\n%s\n%s\n' "$HOME/.profile" "$HOME/.bashrc" "$HOME/.zshrc" | sort -u)
-  [ -f "$HOME/.config/fish/config.fish" ] && \
-    _pu_targets=$(printf '%s\n%s\n' "$_pu_targets" "$HOME/.config/fish/config.fish")
-  [ -f "$HOME/.bash_profile" ] && \
-    _pu_targets=$(printf '%s\n%s\n' "$_pu_targets" "$HOME/.bash_profile")
+  _pu_failed=0
+  _pu_targets=$(rc_files_all | sort -u)
   while IFS= read -r _pu_f; do
     [ -f "$_pu_f" ] || continue
     if grep -qF "$path_marker_begin" "$_pu_f" 2>/dev/null; then
-      _pu_tmp="$_pu_f.tmp.$$"
-      awk -v b="$path_marker_begin" -v e="$path_marker_end" '
-        $0 == b { skip = 1; next }
-        $0 == e { skip = 0; next }
-        !skip { print }
-      ' "$_pu_f" > "$_pu_tmp" && mv -f "$_pu_tmp" "$_pu_f"
-      info "PATH block removed from $_pu_f"
+      if path_strip_blocks "$_pu_f"; then
+        info "PATH block removed from $_pu_f"
+      else
+        warn "cannot remove PATH block from $_pu_f (permission denied or incomplete marker pair?)"
+        _pu_failed=1
+      fi
     fi
   done <<EOF
 $_pu_targets
 EOF
+  [ "$_pu_failed" -eq 0 ]
 }
 
 # ------------------------------------------------------------------ resolve
@@ -1021,9 +1535,12 @@ resolve_install_spec() {
   _rs_want=$1; _rs_ch=$2; _rs_os=$3; _rs_arch=$4; _rs_fs=$5; _rs_ref=$6
   RES_MODE=""; RES_VERSION=""; RES_TAG=""; RES_REPO=""
   RES_ASSET_URL=""; RES_MANIFEST_URL=""; RES_REF=""
+  if [ -n "$_rs_ref" ] && ! is_safe_ref "$_rs_ref"; then
+    die_c 2 "unsafe source ref '$_rs_ref' — use a tag, branch, or commit without traversal"
+  fi
 
   # ---- explicit source build requested?
-  if [ "$_rs_fs" -eq 1 ] || [ -n "$POORIA_FROM_SOURCE" ]; then
+  if [ "$_rs_fs" -eq 1 ] || env_true "$POORIA_FROM_SOURCE"; then
     RES_MODE=source
     RES_REF=${_rs_ref:-main}
     RES_VERSION=src
@@ -1039,7 +1556,7 @@ resolve_install_spec() {
       [ -n "$_rs_cv" ] || die_c 3 "dist base $_rs_base has no channel-$_rs_ch.txt / versions.txt"
       _rs_want=$_rs_cv
     fi
-    _rs_want=$(normalize_version "$_rs_want")
+    _rs_want=$(normalize_version "$_rs_want") || exit 2
     _rs_asset=$(asset_name_for "$_rs_want" "$_rs_os" "$_rs_arch")
     _rs_mf=$(manifest_name_for "$_rs_want" "$_rs_os" "$_rs_arch")
     if dist_is_local; then
@@ -1059,7 +1576,7 @@ resolve_install_spec() {
 
   # ---- 2) GitHub Releases
   if [ -n "$_rs_want" ] && [ "$_rs_want" != latest ]; then
-    _rs_want=$(normalize_version "$_rs_want")
+    _rs_want=$(normalize_version "$_rs_want") || exit 2
     _rs_found=0
     for _rs_cand in $(tag_candidates "$_rs_want"); do
       if _rs_line=$(find_release_by_tag "$_rs_cand"); then
@@ -1081,7 +1598,7 @@ resolve_install_spec() {
           return 0
           ;;
         *)
-          if [ "${POORIA_NO_BUILD:-}" = 1 ]; then
+          if env_true "${POORIA_NO_BUILD:-}"; then
             die_c 5 "release $RES_TAG has no prebuilt asset for $_rs_os-$_rs_arch (and source builds are disabled)"
           fi
           warn "release $RES_TAG has no prebuilt asset for $_rs_os-$_rs_arch — falling back to a source build"
@@ -1091,7 +1608,7 @@ resolve_install_spec() {
       esac
     fi
     # no release found for this version: fall through to a source build at that ref
-    if [ "${POORIA_NO_BUILD:-}" != 1 ]; then
+    if ! env_true "${POORIA_NO_BUILD:-}"; then
       warn "no GitHub release found for version $_rs_want — falling back to a source build at ref '$_rs_want'"
       RES_MODE=source; RES_REF=$_rs_want; RES_VERSION=src
       return 0
@@ -1111,7 +1628,7 @@ resolve_install_spec() {
   fi
 
   # ---- 3) source build fallback
-  if [ "${POORIA_NO_BUILD:-}" = 1 ]; then
+  if env_true "${POORIA_NO_BUILD:-}"; then
     die_c 5 "no prebuilt $_rs_ch release for $_rs_os-$_rs_arch (source builds disabled with --no-build)"
   fi
   info "no prebuilt $_rs_ch toolchain release found for $_rs_os-$_rs_arch — will build from source"
@@ -1145,15 +1662,19 @@ do_install() { # want ch os arch from_source ref reinstall modify_path component
 
   _di_final=$RES_VERSION
   [ "$RES_MODE" = source ] && _di_final=""   # determined after the build
+  if [ "$RES_MODE" != source ]; then
+    assert_safe_version "$_di_final" || exit 2
+  fi
 
   if [ -n "$_di_final" ] && is_installed "$_di_final" && [ "$_di_re" -eq 0 ]; then
     ok "POORIA $_di_final is already installed"
     if [ -z "$(active_version)" ]; then
       set_active "$_di_final"; history_push "$_di_final"
-      write_shims
-      [ "$_di_mp" -eq 1 ] && path_modify
       ok "activated $_di_final"
     fi
+    # Repeated installs repair missing shims/PATH without touching the toolchain
+    write_shims
+    [ "$_di_mp" -eq 1 ] && path_modify
     settings_set channel "$_di_ch"
     printf '%s\n' "$_di_ch" > "$POORIA_HOME/cache/channel"
     if [ -n "$_di_comps" ]; then
@@ -1173,6 +1694,7 @@ do_install() { # want ch os arch from_source ref reinstall modify_path component
     [ -n "$_di_top" ] || { rm -rf "$_di_stage"; lock_release; die_c 8 "internal: staged source build missing"; }
     _di_final=$(cat "$_di_stage/.built-version" 2>/dev/null || echo "")
     [ -n "$_di_final" ] || { rm -rf "$_di_stage"; lock_release; die_c 8 "internal: built version unknown"; }
+    assert_safe_version "$_di_final" || { rm -rf "$_di_stage"; lock_release; exit 2; }
     if is_installed "$_di_final" && [ "$_di_re" -eq 0 ]; then
       ok "POORIA $_di_final already installed"
       rm -rf "$_di_stage"; lock_release
@@ -1202,9 +1724,13 @@ do_install() { # want ch os arch from_source ref reinstall modify_path component
       _di_mv=$(manifest_get "$_di_mf" version)
       _di_mo=$(manifest_get "$_di_mf" os)
       _di_ma=$(manifest_get "$_di_mf" arch)
-      [ -z "$_di_mv" ] || [ "$_di_mv" = "$RES_VERSION" ] || warn "manifest version $_di_mv != resolved $RES_VERSION"
+      _di_mc=$(manifest_get "$_di_mf" channel)
+      [ -z "$_di_mv" ] || [ "$_di_mv" = "$RES_VERSION" ] || \
+        die_c 4 "manifest version '$_di_mv' does not match requested version '$RES_VERSION'"
       [ -z "$_di_mo" ] || [ "$_di_mo" = "$_di_os" ] || die_c 4 "manifest os '$_di_mo' does not match host $_di_os"
       [ -z "$_di_ma" ] || [ "$_di_ma" = "$_di_arch" ] || die_c 4 "manifest arch '$_di_ma' does not match host $_di_arch"
+      [ -z "$_di_mc" ] || [ "$_di_mc" = "$_di_ch" ] || \
+        warn "manifest declares channel '$_di_mc' but '$_di_ch' was requested — use --channel $_di_mc for updates of this version"
     fi
 
     step_next "Extracting (archive paths validated)"
@@ -1225,6 +1751,26 @@ do_install() { # want ch os arch from_source ref reinstall modify_path component
     [ -n "$_di_mf" ] && [ -f "$_di_mf" ] && cp "$_di_mf" "$_di_stage_top/.manifest"
   fi
 
+  if [ "$RES_MODE" = source ]; then
+    # Finish all staged metadata before replacing an existing installation.
+    {
+      printf 'version=%s\n' "$_di_final"
+      printf 'source-repo=%s\n' "$POORIA_SOURCE_REPO"
+      printf 'source-ref=%s\n' "${_di_ref:-$RES_REF}"
+      printf 'source-sha=%s\n' "$(manifest_get "$_di_stage_top/.pooria-source" source-sha unknown)"
+      printf 'os=%s\n' "$_di_os"
+      printf 'arch=%s\n' "$_di_arch"
+      printf 'channel=%s\n' "$_di_ch"
+      printf 'installed-at=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date)"
+      printf 'built-from-source=1\n'
+    } > "$_di_stage_top/.pooria-release" || die_c 1 "cannot write staged release metadata"
+  fi
+
+  write_toolchain_integrity "$_di_stage_top" || {
+    rm -rf "$_di_stage"; lock_release
+    die_c 8 "could not record the staged toolchain checksum"
+  }
+
   step_next "Health check"
   if ! health_check_toolchain "$_di_stage_top"; then
     err "installation aborted — the staged toolchain failed its health check"
@@ -1233,32 +1779,46 @@ do_install() { # want ch os arch from_source ref reinstall modify_path component
     exit 8
   fi
 
-  # commit: atomic move into versions/
-  _di_dest=$(version_dir "$_di_final")
-  if [ -d "$_di_dest" ]; then
+  # Commit by renaming the old version aside, then renaming the fully staged
+  # version into place. If the second rename fails, restore the old version.
+  _di_dest=$(version_dir "$_di_final") || { rm -rf "$_di_stage"; lock_release; exit 2; }
+  _di_backup=""
+  if [ -e "$_di_dest" ] || [ -L "$_di_dest" ]; then
+    if [ ! -d "$_di_dest" ] || [ -L "$_di_dest" ]; then
+      rm -rf "$_di_stage"; lock_release
+      die_c 1 "version destination $_di_dest is not a real directory; refusing to replace it"
+    fi
     if [ "$_di_re" -ne 1 ]; then
       rm -rf "$_di_stage"; lock_release
       die_c 1 "version $_di_final already exists (use --reinstall)"
     fi
-    rm -rf "$_di_dest"
+    _di_backup="$_di_dest.previous.$$"
+    _di_backup_n=0
+    while [ -e "$_di_backup" ] || [ -L "$_di_backup" ]; do
+      _di_backup_n=$((_di_backup_n + 1))
+      _di_backup="$_di_dest.previous.$$.$_di_backup_n"
+    done
+    if ! mv "$_di_dest" "$_di_backup"; then
+      rm -rf "$_di_stage"; lock_release
+      die_c 1 "cannot preserve existing version $_di_final before reinstall"
+    fi
   fi
-  mkdir -p "$(dirname "$_di_dest")"
-  if ! mv "$_di_stage_top" "$_di_dest"; then
+  if ! mkdir -p "$(dirname "$_di_dest")"; then
+    if [ -n "$_di_backup" ] && [ -d "$_di_backup" ]; then
+      mv "$_di_backup" "$_di_dest" 2>/dev/null || warn "could not restore previous version from $_di_backup; it is preserved there"
+    fi
     rm -rf "$_di_stage"; lock_release
-    die_c 1 "cannot move toolchain into $_di_dest"
+    die_c 1 "cannot create versions directory; previous version was restored when possible"
   fi
-  if [ "$RES_MODE" = source ]; then
-    {
-      printf 'version=%s\n' "$_di_final"
-      printf 'source-repo=%s\n' "$POORIA_SOURCE_REPO"
-      printf 'source-ref=%s\n' "${_di_ref:-$RES_REF}"
-      printf 'source-sha=%s\n' "$(manifest_get "$_di_dest/.pooria-source" source-sha unknown)"
-      printf 'os=%s\n' "$_di_os"
-      printf 'arch=%s\n' "$_di_arch"
-      printf 'channel=%s\n' "$_di_ch"
-      printf 'installed-at=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date)"
-      printf 'built-from-source=1\n'
-    } > "$_di_dest/.pooria-release"
+  if ! mv "$_di_stage_top" "$_di_dest"; then
+    if [ -n "$_di_backup" ] && [ -d "$_di_backup" ]; then
+      mv "$_di_backup" "$_di_dest" 2>/dev/null || warn "could not restore previous version from $_di_backup; it is preserved there"
+    fi
+    rm -rf "$_di_stage"; lock_release
+    die_c 1 "cannot move toolchain into $_di_dest; previous version was restored when possible"
+  fi
+  if [ -n "$_di_backup" ]; then
+    rm -rf "$_di_backup" 2>/dev/null || warn "could not remove backup $_di_backup; remove it manually after verifying the reinstall"
   fi
   rm -rf "$_di_stage"
 
@@ -1324,6 +1884,10 @@ cmd_update() {
     fi
     if [ "$_cu_target" = "$_cu_active" ]; then
       ok "already up to date: $_cu_active ($_cu_ch)"
+      # An update of an already-current version is also a repair entry point:
+      # restore missing shims/PATH without replacing the verified toolchain.
+      write_shims
+      [ "$_cu_mp" -eq 1 ] && path_modify
       _cu_pend=$(settings_get components.pending "")
       [ -n "$_cu_pend" ] && install_components "$_cu_pend" "$_cu_active" "$_cu_ch"
       return 0
@@ -1350,7 +1914,7 @@ _resolve_latest_version() { # channel os arch → version
 
 # ---------------------------------------------------------------- auto check
 maybe_auto_check() { # — never fatal, never slow
-  [ -n "$POORIA_NO_AUTO_CHECK" ] && return 0
+  env_true "$POORIA_NO_AUTO_CHECK" && return 0
   [ "$(settings_get auto-check true)" = true ] || return 0
   [ -f "$POORIA_HOME/cache/channel" ] || return 0
   _mac_last=$(settings_get last-check 0)
@@ -1423,14 +1987,18 @@ cmd_list() {
 cmd_use() {
   _cu2_target=${1:-}
   [ -n "$_cu2_target" ] || die_c 2 "usage: pooriaup use <version>"
-  _cu2_target=$(normalize_version "$_cu2_target")
+  _cu2_target=$(normalize_version "$_cu2_target") || exit 2
   home_init
-  is_installed "$_cu2_target" || die_c 7 "version $_cu2_target is not installed (see: pooriaup list)"
+  lock_acquire
+  is_installed "$_cu2_target" || { lock_release; die_c 7 "version $_cu2_target is not installed (see: pooriaup list)"; }
+  if ! health_check_toolchain "$(version_dir "$_cu2_target")" 2>/dev/null; then
+    lock_release
+    die_c 1 "cannot activate broken version $_cu2_target — repair it first: pooriaup repair $_cu2_target"
+  fi
   set_active "$_cu2_target"
   history_push "$_cu2_target"
   write_shims
-  health_check_toolchain "$(version_dir "$_cu2_target")" || \
-    warn "health check reported a problem for $_cu2_target — run: pooriaup doctor"
+  lock_release
   ok "now using POORIA $_cu2_target"
 }
 
@@ -1442,13 +2010,13 @@ cmd_rollback() {
   _cr_prev=$(history_prev)
   [ -n "$_cr_prev" ] || die_c 7 "no previous version recorded — nothing to roll back to"
   is_installed "$_cr_prev" || die_c 7 "previous version $_cr_prev is no longer installed (uninstalled?)"
-  cmd_use "$_cr_prev"
+  cmd_use "$_cr_prev" || return $?
   ok "rolled back: ${_cr_active} → $_cr_prev"
 }
 
 # ---------------------------------------------------------------- uninstall
 _remove_version() {
-  _rv_d=$(version_dir "$1")
+  _rv_d=$(version_dir "$1") || { warn "refusing to remove unsafe version path '$1'"; return 1; }
   [ -d "$_rv_d" ] || return 0
   rm -rf "$_rv_d" || { warn "failed to remove $_rv_d"; return 1; }
 }
@@ -1456,8 +2024,11 @@ _remove_version() {
 newest_installed() {
   _ni_best=""
   for _ni_d in "$POORIA_HOME/versions"/*; do
-    [ -d "$_ni_d" ] || continue
+    [ -d "$_ni_d" ] && [ ! -L "$_ni_d" ] || continue
     _ni_v=$(basename "$_ni_d")
+    is_safe_version "$_ni_v" || continue
+    is_installed "$_ni_v" || continue
+    health_check_toolchain "$_ni_d" 2>/dev/null || continue
     if [ -z "$_ni_best" ] || semver_gt "$_ni_v" "$_ni_best"; then
       _ni_best=$_ni_v
     fi
@@ -1465,72 +2036,97 @@ newest_installed() {
   printf '%s\n' "$_ni_best"
 }
 
+# caller must hold the lock
 purge_everything() {
-  path_unmodify
-  lock_acquire
-  rm -rf "$POORIA_HOME/versions" "$POORIA_HOME/bin" "$POORIA_HOME/staging" \
+  _pe_mp=${1:-1}
+  if [ "$_pe_mp" -eq 1 ] && ! path_unmodify; then
+    lock_release
+    die_c 1 "PATH cleanup was incomplete; POORIA data was left in place so the operation can be retried"
+  fi
+  if ! rm -rf "$POORIA_HOME/versions" "$POORIA_HOME/bin" "$POORIA_HOME/staging" \
          "$POORIA_HOME/cache" "$POORIA_HOME/components" "$POORIA_HOME/history" \
-         "$POORIA_HOME/log" "$POORIA_HOME/settings.conf" "$POORIA_HOME/active" \
-         "$POORIA_HOME/lock" 2>/dev/null || true
+         "$POORIA_HOME/log" "$POORIA_HOME/settings.conf" "$POORIA_HOME/active" 2>/dev/null; then
+    die_c 1 "could not remove POORIA data under $POORIA_HOME (permission denied?) — check permissions and retry"
+  fi
   lock_release
-  ok "POORIA fully removed from $POORIA_HOME (PATH entries cleaned)"
+  if [ "$_pe_mp" -eq 1 ]; then
+    ok "POORIA fully removed from $POORIA_HOME (PATH entries cleaned)"
+  else
+    ok "POORIA fully removed from $POORIA_HOME (PATH left unchanged)"
+  fi
   info "reinstall any time with: curl -sSf <install.sh URL> | sh"
 }
 
 cmd_uninstall() {
-  _cu3_target=""; _cu3_all=0; _cu3_purge=0; _cu3_force=0
+  _cu3_target=""; _cu3_all=0; _cu3_purge=0; _cu3_force=0; _cu3_mp=1
   while [ $# -gt 0 ]; do
     case "$1" in
       --all) _cu3_all=1; shift ;;
       --purge) _cu3_purge=1; shift ;;
+      --no-modify-path) _cu3_mp=0; shift ;;
       --force) _cu3_force=1; shift ;;
       -*) die_c 2 "uninstall: unknown option $1" ;;
       *) _cu3_target=$1; shift ;;
     esac
   done
   home_init
+  assert_safe_home
+  lock_acquire
 
   if [ "$_cu3_purge" -eq 1 ] && [ -z "$_cu3_target" ] && [ "$_cu3_all" -eq 0 ]; then
-    purge_everything
+    purge_everything "$_cu3_mp"
     return 0
   fi
 
-  lock_acquire
-
   if [ "$_cu3_all" -eq 1 ]; then
+    if [ "$_cu3_mp" -eq 1 ] && ! path_unmodify; then
+      lock_release
+      die_c 1 "PATH cleanup was incomplete; versions were not removed"
+    fi
     for _cu3_d in "$POORIA_HOME/versions"/*; do
       [ -d "$_cu3_d" ] || continue
-      _remove_version "$(basename "$_cu3_d")"
+      _remove_version "$(basename "$_cu3_d")" || {
+        lock_release
+        die_c 1 "could not remove POORIA version $(basename "$_cu3_d") (permission denied?)"
+      }
     done
-    rm -f "$POORIA_HOME/active"
+    rm -f "$POORIA_HOME/active" || { lock_release; die_c 1 "could not clear $POORIA_HOME/active"; }
     if [ "$_cu3_purge" -eq 1 ]; then
-      lock_release
-      purge_everything
+      purge_everything "$_cu3_mp"
       return 0
     fi
-    path_unmodify
     ok "all POORIA versions removed (pooriaup itself kept — use --purge for a full cleanup)"
     lock_release
     return 0
   fi
 
   [ -n "$_cu3_target" ] || { lock_release; die_c 2 "usage: pooriaup uninstall <version>|--all [--purge]"; }
-  _cu3_target=$(normalize_version "$_cu3_target")
+  _cu3_target=$(normalize_version "$_cu3_target") || exit 2
   if ! is_installed "$_cu3_target"; then
-    lock_release
-    die_c 7 "version $_cu3_target is not installed"
+    _cu3_dir=$(version_dir "$_cu3_target") || exit 2
+    if [ "$_cu3_force" -ne 1 ] || [ ! -d "$_cu3_dir" ] || [ -L "$_cu3_dir" ]; then
+      lock_release
+      die_c 7 "version $_cu3_target is not installed (use --force only to remove an incomplete directory)"
+    fi
   fi
-  _remove_version "$_cu3_target"
+  _remove_version "$_cu3_target" || {
+    lock_release
+    die_c 1 "could not remove POORIA version $_cu3_target (permission denied?)"
+  }
 
   _cu3_active=$(active_version)
   if [ "$_cu3_active" = "$_cu3_target" ]; then
     _cu3_next=$(newest_installed)
-    if [ -n "$_cu3_next" ]; then
+    if [ -n "$_cu3_next" ] && health_check_toolchain "$(version_dir "$_cu3_next")" 2>/dev/null; then
       set_active "$_cu3_next"; write_shims
       ok "active version removed — switched to $_cu3_next"
     else
       rm -f "$POORIA_HOME/active"
-      warn "no versions left — POORIA is no longer active (reinstall with: pooriaup install)"
+      if [ -n "$_cu3_next" ]; then
+        warn "remaining version $_cu3_next failed its health check — POORIA is inactive; run: pooriaup repair $_cu3_next"
+      else
+        warn "no versions left — POORIA is no longer active (reinstall with: pooriaup install)"
+      fi
     fi
   fi
   ok "uninstalled $_cu3_target"
@@ -1551,15 +2147,27 @@ component_names_available() { # manifest-file
 install_components() { # csv requested active_version channel
   _ic_req=$1; _ic_ver=$2; _ic_ch=$3
   [ -n "$_ic_req" ] || return 0
+  is_safe_version "$_ic_ver" || die_c 2 "invalid active version for components: '$_ic_ver'"
   _ic_os=$(host_os); _ic_arch=$(host_arch)
+  _ic_release="$POORIA_HOME/versions/$_ic_ver/.pooria-release"
+  _ic_repo=$(manifest_get "$_ic_release" repo "$POORIA_MIRROR_REPO")
+  _ic_tag=$(manifest_get "$_ic_release" tag "$_ic_ver")
+  if ! is_safe_repo_slug "$_ic_repo" || ! is_safe_version "$_ic_tag"; then
+    die_c 4 "unsafe repository or release metadata for POORIA $_ic_ver — refusing component download"
+  fi
   _ic_mf="$POORIA_HOME/versions/$_ic_ver/.manifest"
+  [ ! -L "$_ic_mf" ] || die_c 4 "refusing symlink component manifest: $_ic_mf"
   if [ ! -f "$_ic_mf" ]; then
     _ic_base=$(dist_base_url)
     if [ -n "$_ic_base" ]; then
-      dist_stdout "$(manifest_name_for "$_ic_ver" "$_ic_os" "$_ic_arch")" > "$_ic_mf" 2>/dev/null || rm -f "$_ic_mf"
+      _ic_mf_tmp="$_ic_mf.tmp.$$"
+      rm -f "$_ic_mf_tmp"
+      if dist_stdout "$(manifest_name_for "$_ic_ver" "$_ic_os" "$_ic_arch")" > "$_ic_mf_tmp" 2>/dev/null && [ -s "$_ic_mf_tmp" ]; then
+        mv -f "$_ic_mf_tmp" "$_ic_mf" || { rm -f "$_ic_mf_tmp"; die_c 1 "cannot store component manifest"; }
+      else
+        rm -f "$_ic_mf_tmp"
+      fi
     else
-      _ic_repo=$(manifest_get "$POORIA_HOME/versions/$_ic_ver/.pooria-release" repo "$POORIA_MIRROR_REPO")
-      _ic_tag=$(manifest_get "$POORIA_HOME/versions/$_ic_ver/.pooria-release" tag "$_ic_ver")
       download "$POORIA_GITHUB/$_ic_repo/releases/download/$_ic_tag/$(manifest_name_for "$_ic_ver" "$_ic_os" "$_ic_arch")" "$_ic_mf" 2>/dev/null || rm -f "$_ic_mf"
     fi
   fi
@@ -1573,10 +2181,15 @@ install_components() { # csv requested active_version channel
   printf '%s\n' "$_ic_req" | tr ',' '\n' | sed '/^$/d' > "$_ic_list_f"
   while IFS= read -r _ic_c; do
     [ -n "$_ic_c" ] || continue
+    assert_safe_component_name "$_ic_c"
     _ic_state=$(manifest_get "$_ic_mf" "component.$_ic_c" "")
     if [ "$_ic_state" = available ]; then
       _ic_asset=$(manifest_get "$_ic_mf" "component.$_ic_c.asset")
       _ic_hash=$(manifest_get "$_ic_mf" "component.$_ic_c.sha256")
+      if ! is_safe_asset_name "$_ic_asset"; then
+        warn "component '$_ic_c' has an unsafe asset name — skipping (fail closed)"
+        continue
+      fi
       info "installing component '$_ic_c'"
       _ic_stage="$POORIA_HOME/staging/comp.$$"
       rm -rf "$_ic_stage"; mkdir -p "$_ic_stage"
@@ -1585,8 +2198,6 @@ install_components() { # csv requested active_version channel
       if [ -n "$_ic_base" ]; then
         if dist_stdout "$_ic_asset" > "$_ic_stage/$_ic_asset" 2>/dev/null; then _ic_dl=1; fi
       else
-        _ic_repo=$(manifest_get "$POORIA_HOME/versions/$_ic_ver/.pooria-release" repo "$POORIA_MIRROR_REPO")
-        _ic_tag=$(manifest_get "$POORIA_HOME/versions/$_ic_ver/.pooria-release" tag "$_ic_ver")
         if download "$POORIA_GITHUB/$_ic_repo/releases/download/$_ic_tag/$_ic_asset" "$_ic_stage/$_ic_asset" 2>/dev/null; then
           _ic_dl=1
         fi
@@ -1604,8 +2215,17 @@ install_components() { # csv requested active_version channel
       verify_sha256 "$_ic_stage/$_ic_asset" "$_ic_hash" "component $_ic_c"
       _ic_top=$(archive_list_validated "$_ic_stage/$_ic_asset") || { rm -rf "$_ic_stage"; continue; }
       extract_validated "$_ic_stage/$_ic_asset" "$_ic_stage/x" "$_ic_top" || { rm -rf "$_ic_stage"; continue; }
-      mkdir -p "$POORIA_HOME/components/$_ic_c"
-      find "$_ic_stage/x/$_ic_top" -mindepth 1 -maxdepth 1 -exec mv {} "$POORIA_HOME/components/$_ic_c/" \;
+      _ic_dest="$POORIA_HOME/components/$_ic_c"
+      [ ! -L "$_ic_dest" ] || die_c 1 "refusing component destination symlink: $_ic_dest"
+      if [ -e "$_ic_dest" ] && [ ! -d "$_ic_dest" ]; then
+        die_c 1 "component destination exists but is not a directory: $_ic_dest"
+      fi
+      mkdir -p "$_ic_dest" || { rm -rf "$_ic_stage"; die_c 1 "cannot create component destination $_ic_dest"; }
+      if ! find "$_ic_stage/x/$_ic_top" -mindepth 1 -maxdepth 1 -exec mv {} "$_ic_dest/" \; ; then
+        warn "could not move all files for component '$_ic_c'; inspect $_ic_dest"
+        rm -rf "$_ic_stage"
+        continue
+      fi
       rm -rf "$_ic_stage"
       ok "component '$_ic_c' installed"
       # installed components are no longer pending
@@ -1648,6 +2268,7 @@ cmd_component() {
     install)
       _cc_n=${1:-}
       [ -n "$_cc_n" ] || die_c 2 "usage: pooriaup component install <name>"
+      assert_safe_component_name "$_cc_n"
       _cc_av=$(active_version)
       [ -n "$_cc_av" ] || die_c 7 "no active version — run: pooriaup install"
       lock_acquire
@@ -1657,9 +2278,12 @@ cmd_component() {
     uninstall)
       _cc_n=${1:-}
       [ -n "$_cc_n" ] || die_c 2 "usage: pooriaup component uninstall <name>"
-      [ -d "$POORIA_HOME/components/$_cc_n" ] || die_c 7 "component '$_cc_n' is not installed"
+      assert_safe_component_name "$_cc_n"
+      _cc_dest="$POORIA_HOME/components/$_cc_n"
+      [ ! -L "$_cc_dest" ] || die_c 1 "refusing to remove component symlink: $_cc_dest"
+      [ -d "$_cc_dest" ] || die_c 7 "component '$_cc_n' is not installed"
       lock_acquire
-      rm -rf "$POORIA_HOME/components/$_cc_n"
+      rm -rf "$_cc_dest" || { lock_release; die_c 1 "could not remove component '$_cc_n'"; }
       if [ -d "$POORIA_HOME/bin" ]; then
         for _cc_b in "$POORIA_HOME/bin"/*; do
           [ -f "$_cc_b" ] || continue
@@ -1756,7 +2380,7 @@ cmd_doctor() {
     if health_check_toolchain "$(version_dir "$_cd_active")" 2>/dev/null; then
       _cd_report ok "'por version' runs"
     else
-      _cd_report fail "'por version' does not run for $_cd_active" "reinstall: pooriaup install $_cd_active --reinstall"
+      _cd_report fail "'por version' does not run for $_cd_active" "repair from verified artifacts: pooriaup repair $_cd_active (or: pooriaup install $_cd_active --reinstall)"
     fi
   fi
 
@@ -1874,6 +2498,33 @@ EOF
   return 0
 }
 
+# -------------------------------------------------------------------- repair
+# Reinstall a version from verified artifacts (never executes unverified
+# binaries; the staged toolchain passes SHA-256/manifest checks and a health
+# check before activation). Uses the same download/resolution pipeline as
+# `install --reinstall` so checksums, manifest and PATH rules are identical.
+cmd_repair() {
+  _cr_ver=${1:-}
+  _cr_os=$(host_os); _cr_arch=$(host_arch)
+  require_supported_platform "$_cr_os" "$_cr_arch"
+  home_init
+  if [ -n "$_cr_ver" ]; then
+    _cr_ver=$(normalize_version "$_cr_ver") || exit 2
+    if ! is_installed "$_cr_ver"; then
+      die_c 7 "version $_cr_ver is not installed — use 'pooriaup install $_cr_ver' instead"
+    fi
+  else
+    _cr_ver=$(active_version)
+    [ -n "$_cr_ver" ] || die_c 7 "no active version to repair — run: pooriaup install"
+  fi
+  info "repairing POORIA $_cr_ver from verified artifacts"
+  # preserve PATH policy: repair regenerates shims by default unless
+  # --no-modify-path was passed (handled by main via _opt_mp)
+  do_install "$_cr_ver" "$(settings_get channel "$_opt_ch")" "$_cr_os" "$_cr_arch" \
+             0 "" 1 "$_opt_mp" ""
+  ok "repair complete: $_cr_ver"
+}
+
 # ------------------------------------------------------------------ selftest
 cmd_selftest() {
   _st_fails=0
@@ -1892,8 +2543,13 @@ cmd_selftest() {
   _st_t "rc.2 > rc.1" yes "$(semver_gt 1.0.0-rc.2 1.0.0-rc.1 && echo yes || echo no)"
   _st_t "build metadata ignored" no "$(semver_gt 1.0.0+a 1.0.0+b && echo yes || echo no)"
   _st_t "v-prefix parses" yes "$(is_semver v0.1.0 && echo yes || echo no)"
+  _st_t "extra semver components rejected" no "$(is_semver 1.2.3.4 && echo yes || echo no)"
+  _st_t "empty prerelease rejected" no "$(is_semver 1.2.3- && echo yes || echo no)"
+  _st_t "unsafe release tag rejected" no "$(is_safe_version '1.2.3/../../x' && echo yes || echo no)"
   _st_t "normalize v0.1.0" 0.1.0 "$(normalize_version v0.1.0)"
   _st_t "asset naming" pooria-0.1.0-linux-x86_64.tar.gz "$(asset_name_for 0.1.0 linux x86_64)"
+  _st_t "repository slug accepted" yes "$(is_safe_repo_slug xpoorib/pooria-language && echo yes || echo no)"
+  _st_t "component traversal rejected" no "$(is_safe_component_name ../../x && echo yes || echo no)"
 
   # archive path validation
   _st_tmp=$(mktemp -d "${TMPDIR:-/tmp}/pooriaup-selftest.XXXXXX") || exit 1
@@ -1901,6 +2557,9 @@ cmd_selftest() {
   ( cd "$_st_tmp/d" && mkdir -p a && echo hi > a/f && tar -czf "$_st_tmp/good.tar.gz" a )
   _st_top=$(archive_list_validated "$_st_tmp/good.tar.gz" 2>/dev/null) || _st_top=REJECTED
   _st_t "safe archive accepted" a "$_st_top"
+  ( cd "$_st_tmp/d" && tar -czf "$_st_tmp/dot.tar.gz" ./a )
+  _st_top=$(archive_list_validated "$_st_tmp/dot.tar.gz" 2>/dev/null) || _st_top=REJECTED
+  _st_t "dot-slash archive top normalized" a "$_st_top"
 
   # unsafe archive: member with a ".." component (crafted with python3 so
   # the test does not depend on GNU-tar-specific transforms)
@@ -1991,6 +2650,13 @@ main() {
   if [ "$_opt_ch_given" -eq 0 ]; then
     _opt_ch=$(settings_get channel stable)
   fi
+  case "$_opt_ch" in
+    stable|prerelease) : ;;
+    *) die_c 2 "invalid channel '$_opt_ch' — expected 'stable' or 'prerelease'" ;;
+  esac
+  validate_config
+  # Validate POORIA_HOME before any command that might create or delete it.
+  assert_safe_home
 
   case "$_cmd" in
     install)
@@ -2007,6 +2673,7 @@ main() {
       [ "$_opt_check" -eq 1 ] && set -- "$@" --check
       [ "$_opt_ch_given" -eq 1 ] && set -- "$@" --channel "$_opt_ch"
       [ -n "$_opt_comps" ] && set -- "$@" --components "$_opt_comps"
+      [ "$_opt_mp" -eq 0 ] && set -- "$@" --no-modify-path
       cmd_update "$@"
       ;;
     list|ls)  cmd_list ;;
@@ -2022,6 +2689,7 @@ main() {
       [ "$_opt_all" -eq 1 ] && set -- "$@" --all
       [ "$_opt_purge" -eq 1 ] && set -- "$@" --purge
       [ "$_opt_force" -eq 1 ] && set -- "$@" --force
+      [ "$_opt_mp" -eq 0 ] && set -- "$@" --no-modify-path
       cmd_uninstall "$@"
       ;;
     doctor)
@@ -2029,6 +2697,10 @@ main() {
       [ "$_opt_fix" -eq 1 ] && set -- --fix
       [ -n "$_positional" ] && set -- "$@" $_positional
       cmd_doctor "$@"
+      ;;
+    repair)
+      # shellcheck disable=SC2086
+      cmd_repair $_positional
       ;;
     # shellcheck disable=SC2086
     component) cmd_component $_positional ;;

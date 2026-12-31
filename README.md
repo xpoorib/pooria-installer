@@ -20,7 +20,7 @@ or with explicit options:
 sh install.sh --channel prerelease        # prerelease channel
 sh install.sh --version 0.1.0             # pin a version
 sh install.sh --offline ./bundle.tar.gz   # no network at all
-sh install.sh --uninstall                 # clean removal
+sh install.sh --uninstall --purge         # full removal (without --purge keeps settings/manager)
 sh install.sh --dry-run                   # show what would happen
 ```
 
@@ -30,7 +30,7 @@ sh install.sh --dry-run                   # show what would happen
 powershell -ExecutionPolicy Bypass -File install.ps1
 powershell -ExecutionPolicy Bypass -File install.ps1 -Channel prerelease
 powershell -ExecutionPolicy Bypass -File install.ps1 -Offline .\pooria-0.1.0-offline-windows-x86_64.tar.gz
-powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall
+powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall -Purge
 ```
 
 ### Windows (graphical)
@@ -73,14 +73,17 @@ pooriaup help        # everything the manager can do
 
 ## Platforms
 
-| Platform | Status |
+| Platform / artifact target | Workflow validation status |
 |---|---|
-| Linux x86_64 | supported — CI-built, test suite green |
-| Linux aarch64 | supported — CI-built (GitHub arm64 runners) |
-| macOS arm64 | supported — CI-built, POSIX suite runs on macOS |
-| macOS x86_64 | supported — CI-built (`macos-15-intel` runner) |
-| Windows x64 | supported — MSYS2 UCRT64 build + PowerShell installers + GUI |
-| anything else | **not supported** — installers detect and refuse; only added when compatible POORIA builds exist |
+| Linux x86_64 | Offline stub lifecycle tested in this Linux sandbox; real release smoke test still required |
+| Linux aarch64 | Release artifact target; not executed in this sandbox |
+| macOS arm64 | Release artifact target; not executed locally — macOS CI required |
+| macOS x86_64 | Release artifact target; not executed locally — macOS CI required |
+| Windows x64 | Release artifact target; PowerShell/Inno not executed locally — Windows CI required |
+| anything else | Refused by detection; no support is claimed without a tested compatible artifact |
+
+A published artifact is not, by itself, evidence that its installation workflow
+has been tested. See [docs/TESTING.md](docs/TESTING.md) for the current gaps.
 
 ## Repository layout
 
@@ -120,16 +123,19 @@ Windows:
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\windows\run-tests.ps1
 ```
 
-CI runs the POSIX suite on Linux and macOS, and the Windows suite under
-both Windows PowerShell 5.1 and PowerShell 7. Releases are published by
+CI is configured to run the POSIX suite on Linux and macOS, and the Windows
+suite under both Windows PowerShell 5.1 and PowerShell 7. Current changes
+still require those platform jobs to pass. Releases are published by
 `release.yml` on every `v*` tag (or manually via *workflow dispatch*).
 
 ## Integrity model
 
 * every toolchain archive ships a `.sha256` sidecar **and** a `.manifest`
   (version, channel, os/arch, size, source repo + pinned commit SHA);
-* installers verify **both** before extraction — mismatch or absence of a
-  checksum fails closed (exit 4);
+* installers verify the sidecar and/or manifest before extraction; when both
+  are present they must agree, and absence of both fails closed (exit 4);
+* downloaded manager scripts and packed offline bundles also require valid
+  checksum sidecars; remote source builds require `POORIA_SOURCE_SHA256`;
 * archive members are validated before extraction: absolute paths, `..`
   traversal, symlinks and multi-top-level archives are rejected;
 * staging → activation is atomic; a crash mid-install never leaves a

@@ -43,10 +43,28 @@ OUT=$("$POORIA_HOME/bin/por" version 2>&1); RC=$?
 assert_rc "por shim runs" 0 "$RC"
 assert_contains "por shim prints version" "$OUT" "pooria 0.1.0"
 
+# Tool arguments and statuses cross the shim without manager-option parsing.
+OUT=$("$POORIA_HOME/bin/por" args 'alpha beta' --literal 2>&1); RC=$?
+assert_rc "por shim forwards arguments" 0 "$RC"
+assert_contains "por shim preserves spaced argument" "$OUT" "arg=alpha beta"
+assert_contains "por shim preserves option-like argument" "$OUT" "arg=--literal"
+_POR_LOG="$T_TMP/por-calls.log"
+: > "$_POR_LOG"
+OUT=$(POORIA_TEST_POR_LOG="$_POR_LOG" "$POORIA_HOME/bin/por" exit 23 2>&1); RC=$?
+assert_rc "por shim forwards tool exit status" 23 "$RC"
+_calls=$(awk 'END { print NR+0 }' "$_POR_LOG")
+assert_eq "por shim executes verified tool once" "1" "$_calls"
+
 # --- already installed is a no-op -----------------------------------------
 run_pooriaup install 0.1.0
 assert_rc "reinstall exits 0" 0 "$RC"
 assert_contains "already installed message" "$OUT" "already installed"
+
+# A repeated install repairs a missing shim without duplicating PATH blocks.
+rm -f "$POORIA_HOME/bin/por"
+run_pooriaup install 0.1.0
+assert_rc "repeated install repairs shim" 0 "$RC"
+assert_file "shim restored by repeated install" "$POORIA_HOME/bin/por"
 
 # --- second version + list --------------------------------------------------
 run_pooriaup install 0.2.0 --channel prerelease

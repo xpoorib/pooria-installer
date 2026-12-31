@@ -42,8 +42,9 @@ What `install.sh` does:
 
 1. platform check (Windows users are pointed at `install.ps1`);
 2. fetch `pooriaup` — manager URL → offline bundle → dist mirror →
-   GitHub Releases → repository copy (last resort, warned);
-3. verify the manager's SHA-256 sidecar when the release publishes one;
+   GitHub Releases → repository copy (only usable with its own checksum);
+3. require a valid manager SHA-256 sidecar; a missing or mismatched sidecar
+   fails closed instead of executing the manager;
 4. hand off to `pooriaup install` (checksummed, path-validated, atomic,
    health-checked);
 5. persist the manager to `$POORIA_HOME/bin/pooriaup`;
@@ -62,7 +63,9 @@ Same flag set in PowerShell style (`-Channel`, `-Offline`, `-DistBase`,
 `-Version`, `-FromSource`, `-NoModifyPath`, `-DryRun`, `-Uninstall`,
 `-Purge`) — `--channel` style also accepted. Manager acquisition order:
 manager URL → offline bundle → dist mirror → GitHub Releases → repository
-copy. The user `PATH` (HKCU, no admin) gets `%POORIA_HOME%\bin` appended.
+copy; either source must include a matching `pooriaup.ps1.sha256` sidecar,
+otherwise installation is refused. The user `PATH` (HKCU, no admin) gets
+`%POORIA_HOME%\bin` appended.
 
 ### Windows (graphical installer)
 
@@ -73,7 +76,7 @@ Run `POORIA-Setup-<version>-windows-x64.exe` from the release page:
 * runs the exact same `install.ps1` the CLI uses (same tests, same
   checksums, same atomicity);
 * adds `%USERPROFILE%\.pooria\bin` to the user PATH;
-* the uninstall entry re-runs `install.ps1 -Uninstall` first.
+* the uninstall entry re-runs `install.ps1 -Uninstall -Purge` first.
 
 See [docs/WINDOWS.md](WINDOWS.md).
 

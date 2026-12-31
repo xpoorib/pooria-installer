@@ -25,6 +25,11 @@ Requirements: Windows PowerShell 5.1 (or PowerShell 7), `tar.exe`,
 dist directory — no network. Set `POORIA_TEST_NETWORK=1` to add a live
 GitHub API resolution check.
 
+The Windows suite has **not** been executed in this Linux authoring sandbox.
+Tree-sitter or other text parsing is not PowerShell or Windows runtime
+validation; run this suite on Windows CI before claiming Windows support for
+these changes.
+
 ### CI
 
 `.github/workflows/ci.yml` on every push/PR:
@@ -47,10 +52,11 @@ smoke tests against the release that was just published**:
 | verify-posix | the documented bootstrap one-liner (`releases/latest/download/install.sh`) installs the published release end-to-end (download → SHA-256 → extract → health check → `por version` → `doctor`/`list`), **and** the offline bundle installs with no network. Served `install.sh`/`pooriaup` bytes are asserted identical to the repo source (catches EOL corruption or stale assets). |
 | verify-windows | `install.ps1` from `releases/latest/download` runs the full lifecycle on a real runner: install → `por version` → `doctor` → `-Uninstall`. |
 
-The whole pipeline (10 jobs) was validated end-to-end for `v0.1.0`.
-Note: `macos-aarch64` occasionally hits hosted-runner capacity and the
-run must be re-triggered (`gh run rerun <id> --failed`) — that is
-infrastructure, not code.
+These jobs must be rerun for every installer change. Historical release runs
+do not validate the current working-tree changes; no current Windows, macOS,
+network, or GUI execution is claimed in this sandbox. Note: `macos-aarch64`
+occasionally hits hosted-runner capacity and the run must be re-triggered
+(`gh run rerun <id> --failed`) — that is infrastructure, not code.
 
 ## Coverage map
 
@@ -61,8 +67,8 @@ infrastructure, not code.
 | selftest | semver ordering, v-prefix, normalize, asset naming, safe/unsafe archive rules |
 | core | install → list → use → rollback → update --check → uninstall → PATH idempotency; channels (stable/prerelease); `--reinstall`; dist-mirror and `file://` bases; progress output |
 | security | tampered archive → exit 4; missing checksum → exit 4; sidecar/manifest disagreement; `..`/absolute/multi-top archives rejected **before** extraction; os/arch manifest mismatch; `POORIA_MANIFEST_SHA256` pin |
-| recovery | stale lock reaped; abandoned `staging/` cleaned; interrupted-install rerun; `doctor --fix`; lock contention (exit 6) |
-| install.sh | online bootstrap (manager checksum verified, PATH block idempotent), `--offline` bundle, `--uninstall` (with and without manager present), `--dry-run`, Windows-host refusal hint |
+| recovery | stale lock reaped; abandoned `staging/` cleaned; interrupted-install rerun; `doctor --fix`; lock contention (exit 6); legacy/missing integrity metadata; active and integrity symlink refusal; safe active-file replacement |
+| install.sh | online bootstrap (manager checksum verified, PATH block idempotent), `--offline` bundle, `--uninstall` (with and without manager present), unverified/linked manager fallback, stale-shim cleanup, `--dry-run`, Windows-host refusal hint |
 | network *(opt-in)* | live GitHub API release index, JSON parser on pretty+compact responses, real source build via codeload (`0.1.0+src.<sha7>`), rc 0 or 5 for asset-less releases |
 
 **Windows suite** (`tests/windows/run-tests.ps1`):
@@ -71,13 +77,14 @@ infrastructure, not code.
 |---|---|
 | syntax | both PowerShell scripts parse cleanly |
 | selftest | built-in integrity checks under 5.1 |
-| install | full install from local dist, checksum verified, shims written, user PATH updated, `por.cmd` executes the active version |
+| install | full install from local dist, checksum verified, shims written, user PATH updated, `por.cmd` executes the active version once with arguments and exit status preserved |
+| integrity | legacy missing metadata refusal/repair; changed binary refusal; active directory refusal; active/version-directory junction handling |
 | versions | second version install, `list`, `use`, `rollback`, `use` of missing version → exit 7 |
 | update | `update --check` reports status, exit 0 |
 | doctor | green run; `--fix` removes a stale lock |
 | security | tampered archive → exit 4; traversal tar → exit 4 + nothing escaped |
 | components | unavailable component → pending marker, exit 0 |
-| uninstall | single-version uninstall auto-switches `active`; `install.ps1 -Uninstall` removes home |
+| uninstall | single-version uninstall auto-switches `active`; non-purge uninstall keeps settings/verified manager but removes stale shims; unverified persisted manager is not executed; `-Uninstall -Purge` removes home |
 | install.ps1 | end-to-end bootstrap (manager checksum, payload persisted), `-DryRun` creates nothing |
 | platform | arm-host guard (asserted only when CI runs on arm) |
 | network *(opt-in)* | live GitHub API index cached |

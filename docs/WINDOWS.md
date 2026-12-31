@@ -21,7 +21,7 @@ Three equivalent ways in:
 4. Open a **new** terminal: `por version`, `pooriaup list`.
 
 The setup bundles the offline payload, so it also works with no network.
-Its *Add/Remove Programs* entry runs `install.ps1 -Uninstall` first
+Its *Add/Remove Programs* entry runs `install.ps1 -Uninstall -Purge` first
 (removes the toolchain, the manager and the PATH entry), then deletes the
 payload folder.
 
